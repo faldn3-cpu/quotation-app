@@ -80,10 +80,11 @@ function doGet(e) {
       msg: "雲端資料庫守門員運作正常，資料讀寫請透過加密 POST 通行證呼叫。"
     });
   } catch (err) {
+    console.error("doGet error:", err);
     return createJsonOutput({
       status: "error",
       code: 500,
-      msg: "雲端守門員查詢異常：" + String(err && err.message ? err.message : err)
+      msg: "雲端守門員查詢暫時發生異常，請稍後再試或聯絡系統管理員。"
     });
   }
 }
@@ -210,10 +211,11 @@ function doPost(e) {
       msg: "不支援的雲端操作指令：" + action
     });
   } catch (err) {
+    console.error("doPost error:", err);
     return createJsonOutput({
       status: "error",
       code: 500,
-      msg: "雲端守門員處理異常：" + String(err && err.message ? err.message : err)
+      msg: "雲端守門員處理暫時發生異常，請稍後再試或聯絡系統管理員。"
     });
   }
 }
@@ -1317,13 +1319,11 @@ function handleSyncSalesData(auth, req) {
       }
     }
 
-    // 一般業務不可直接覆寫領先指標目標、28 天鎖定或審核狀態，僅允許回報實績與新增待審申請
+    // 一般業務不可直接覆寫領先指標目標、28 天鎖定或審核狀態，亦不可自行新增項目；僅允許回報既有項目實績與新增待審申請
     if (!scope.isAdmin && !scope.isManager) {
       if (Array.isArray(incoming.driver_metrics)) {
         var existingMetrics = Array.isArray(currentCloud.driver_metrics) ? currentCloud.driver_metrics : [];
-        if (existingMetrics.length === 0) {
-          currentCloud.driver_metrics = incoming.driver_metrics;
-        } else {
+        if (existingMetrics.length > 0) {
           var nextMetrics = existingMetrics.map(function(em) { return Object.assign({}, em); });
           for (var mi = 0; mi < incoming.driver_metrics.length; mi++) {
             var incM = incoming.driver_metrics[mi];
@@ -1357,8 +1357,6 @@ function handleSyncSalesData(auth, req) {
                   matchedMetric.bar_class = "bar-danger";
                 }
               }
-            } else {
-              nextMetrics.push(incM);
             }
           }
           currentCloud.driver_metrics = nextMetrics;

@@ -27,7 +27,7 @@ data_access.init_database()
 app = FastAPI(
     title="士林電機 FA 業務戰情與報價系統",
     description="整合業務日報 (OGSM)、商機 (CRM)、案件 (Deal) 與跨裝置報價單管理系統",
-    version="1.1.10"
+    version="1.1.11"
 )
 
 

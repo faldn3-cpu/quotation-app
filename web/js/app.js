@@ -14,9 +14,9 @@ document.addEventListener("DOMContentLoaded", () => {
   // ============================================================================
   // 全系統唯一版本總開關 (修改此處即可自動同步畫面所有可見版本文字)
   // ============================================================================
-  const SYSTEM_APP_VERSION = "v1.1.10";
-  const SYSTEM_APP_RELEASE_DATE = "2026-12-03 09:25:00";
-  const SYSTEM_APP_RELEASE_NOTES = "全站正式套用方案 A 微軟商務精緻升級版（Fluent 2 Precision）雙模設計系統、升級側邊欄強調指示條與等寬數字對齊";
+  const SYSTEM_APP_VERSION = "v1.1.11";
+  const SYSTEM_APP_RELEASE_DATE = "2026-12-03 11:30:00";
+  const SYSTEM_APP_RELEASE_NOTES = "雲端守門員強化一般業務領先指標同步權限防呆，並隱藏底層系統錯誤細節";
 
   // 通行證安全暫存輔助函式：優先使用關閉分頁即清除之 sessionStorage，並自動無痛移轉既有 localStorage 通行證
   function getStoredGoogleAccessToken() {
@@ -19577,8 +19577,38 @@ document.addEventListener("DOMContentLoaded", () => {
 
     <div class="help-changelog-card">
       <div class="help-changelog-header">
-        <span class="help-changelog-ver">PWA ${SYSTEM_APP_VERSION}（2026-12-03）｜全站套用方案 A 微軟商務精緻升級版設計系統</span>
-        <span class="help-changelog-tag">最新版本・介面視覺與體驗升級</span>
+        <span class="help-changelog-ver">PWA ${SYSTEM_APP_VERSION}（2026-12-03）｜雲端守門員領先指標權限強化與異常訊息保護</span>
+        <span class="help-changelog-tag">最新版本・後端權限與防呆強化</span>
+      </div>
+      <div class="help-changelog-grid">
+        <div class="help-changelog-row">
+          <div class="help-changelog-label">【修改背景與解決痛點】</div>
+          1. 原雲端守門員於同步業務個人資料時，若一般業務名下尚無領先指標或送出新產品線項目，後端會直接接收整份指標清單，存在未經主管核准即自行設定低目標的漏洞。<br>
+          2. 雲端守門員未預期錯誤發生時，原本會直接將底層系統錯誤字串傳回前端頁面，可能暴露內部實作結構。
+        </div>
+        <div class="help-changelog-row">
+          <div class="help-changelog-label">【異動檔案與核心函式／模組】</div>
+          1. <code>cloud_backend/cloud_gateway.gs</code>：調整 <code>handleSyncSalesData</code> 之一般業務領先指標同步規則，僅允許更新既有項目的實績數值並重新計算達成率與燈號，禁止於空清單時寫入或新增未經核准的產品線目標；調整 <code>doGet</code> 與 <code>doPost</code> 錯誤處理，底層錯誤改記於後台日誌並對外回傳固定安全提示。<br>
+          2. <code>web/js/app.js</code>：升級頂端 <code>SYSTEM_APP_VERSION</code> 至 <code>v1.1.11</code>，並於 <code>HELP_CHANGELOG_HTML</code> 補齊本版交接紀錄。<br>
+          3. <code>web/index.html</code>、<code>web/sw.js</code> 與 <code>server.py</code>：同步版本號與快取參數至 <code>v1.1.11</code>（<code>20261203_v1_1_11</code>）。
+        </div>
+        <div class="help-changelog-row">
+          <div class="help-changelog-label">【商業計算與資安防呆規則】</div>
+          1. <strong>領先指標分權保護</strong>：一般業務僅能針對主管或管理員已核准建立的領先指標回報 <code>actual_val</code>（實績）；若需調整目標值或新增產品線指標，必須透過申請單經主管於雲端核准生效（<code>handleReviewDriverRequest</code>）。<br>
+          2. <strong>錯誤訊息最小化揭露</strong>：異常發生時僅於 Apps Script 執行記錄留存詳細堆疊，不對外部請求輸出原始錯誤文字。
+        </div>
+        <div class="help-changelog-row">
+          <div class="help-changelog-label">【接手人員後續維護注意事項】</div>
+          1. 本次修改了 <code>cloud_backend/cloud_gateway.gs</code>，請務必將最新程式碼貼入 Google Apps Script 專案並於「管理部署作業」建立新版本發布，雲端規則才會正式生效。<br>
+          2. 若新進業務尚未有任何領先指標，請由所屬區域主管或系統管理員透過系統設定或核准申請單建立初始指標。
+        </div>
+      </div>
+    </div>
+
+    <div class="help-changelog-card">
+      <div class="help-changelog-header">
+        <span class="help-changelog-ver">PWA v1.1.10（2026-12-03）｜全站套用方案 A 微軟商務精緻升級版設計系統</span>
+        <span class="help-changelog-tag">歷史版本・介面視覺與體驗升級</span>
       </div>
       <div class="help-changelog-grid">
         <div class="help-changelog-row">
