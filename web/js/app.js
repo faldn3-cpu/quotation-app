@@ -14,9 +14,9 @@ document.addEventListener("DOMContentLoaded", () => {
   // ============================================================================
   // 全系統唯一版本總開關 (修改此處即可自動同步畫面所有可見版本文字)
   // ============================================================================
-  const SYSTEM_APP_VERSION = "v1.1.11";
-  const SYSTEM_APP_RELEASE_DATE = "2026-12-03 11:30:00";
-  const SYSTEM_APP_RELEASE_NOTES = "雲端守門員強化一般業務領先指標同步權限防呆，並隱藏底層系統錯誤細節";
+  const SYSTEM_APP_VERSION = "v1.1.12";
+  const SYSTEM_APP_RELEASE_DATE = "2026-12-03 16:40:00";
+  const SYSTEM_APP_RELEASE_NOTES = "預估金額改為萬元單位、報價單與專案單同案件自動帶入規格、新增專案申請主管彙整與審核管理";
 
   // 通行證安全暫存輔助函式：優先使用關閉分頁即清除之 sessionStorage，並自動無痛移轉既有 localStorage 通行證
   function getStoredGoogleAccessToken() {
@@ -1900,7 +1900,7 @@ document.addEventListener("DOMContentLoaded", () => {
             industry_type: String(bodyObj.industry_type || "").trim(),
             product_series: String(bodyObj.product_series || "").trim(),
             est_quarter: String(bodyObj.est_quarter || "").trim(),
-            est_scale: Number(bodyObj.est_scale) || 0,
+            est_scale: Math.max(0, Number(bodyObj.est_scale) || 0),
             status: bodyObj.create_deal ? "已轉案件" : "挖掘中",
             created_at: rep.created_at
           };
@@ -1958,11 +1958,34 @@ document.addEventListener("DOMContentLoaded", () => {
       if (pathname === "/api/special-price-apps" && upperMethod === "GET") {
         const rawSales = (params.get("sales_name") || "").trim();
         if (!store.special_price_apps_by_sales) store.special_price_apps_by_sales = {};
-        if (!rawSales || rawSales === "ALL") {
-          return jsonResponse(Object.values(store.special_price_apps_by_sales).flat());
+        const isAdmin = canAccessAdminConsole();
+        const realSales = getRealLoggedInSalesName();
+        const isRealMgr = isSalesManager(realSales);
+        if (rawSales === "ALL" && (isAdmin || isRealMgr)) {
+          const myRegion = getSalespersonRegion(realSales);
+          const allItems = [];
+          Object.keys(store.special_price_apps_by_sales).forEach(owner => {
+            if (!isAdmin && getSalespersonRegion(owner) !== myRegion) return;
+            const arr = Array.isArray(store.special_price_apps_by_sales[owner]) ? store.special_price_apps_by_sales[owner] : [];
+            arr.forEach(item => {
+              if (!item) return;
+              allItems.push({
+                ...item,
+                applicant_sales: item.applicant_sales || owner,
+                review_status: item.review_status || "草稿"
+              });
+            });
+          });
+          allItems.sort((a, b) => String(b.updated_at || b.apply_date || "").localeCompare(String(a.updated_at || a.apply_date || "")));
+          return jsonResponse(allItems);
         }
-        const sName = normalizeSales(rawSales);
-        return jsonResponse(Array.isArray(store.special_price_apps_by_sales[sName]) ? store.special_price_apps_by_sales[sName] : []);
+        const sName = normalizeSales(rawSales && rawSales !== "ALL" ? rawSales : realSales);
+        const list = Array.isArray(store.special_price_apps_by_sales[sName]) ? store.special_price_apps_by_sales[sName] : [];
+        return jsonResponse(list.map(item => ({
+          ...item,
+          applicant_sales: item.applicant_sales || sName,
+          review_status: item.review_status || "草稿"
+        })));
       }
 
       if (pathname === "/api/special-price-apps" && upperMethod === "POST") {
@@ -1973,33 +1996,128 @@ document.addEventListener("DOMContentLoaded", () => {
         const allApps = Object.values(store.special_price_apps_by_sales).flat();
         const editId = Number(bodyObj?.id) || 0;
         const nowStr = new Date().toISOString().slice(0, 19).replace("T", " ");
+        const nowIso = new Date().toISOString();
+        const isPriv = canAccessAdminConsole() || isSalesManager(getRealLoggedInSalesName());
+        const allowedSalesStatuses = ["草稿", "審核中", "已取消"];
 
         if (editId > 0) {
           const idx = bucket.findIndex(x => Number(x.id) === editId);
           if (idx >= 0) {
+            const prevRec = bucket[idx] || {};
+            if (!isPriv && prevRec.review_status === "已通過") {
+              return jsonResponse({ detail: "已核准通過的專案申請單已鎖定，無法直接修改" }, 403);
+            }
+            const reqStatus = String(bodyObj?.review_status || prevRec.review_status || "草稿").trim();
+            const safeStatus = isPriv
+              ? (["草稿", "審核中", "已通過", "已退回", "已取消"].includes(reqStatus) ? reqStatus : (prevRec.review_status || "草稿"))
+              : (allowedSalesStatuses.includes(reqStatus) ? reqStatus : (prevRec.review_status || "草稿"));
+            const safeItems = Array.isArray(bodyObj?.items)
+              ? bodyObj.items.map((it, i) => ({
+                  ...(it || {}),
+                  approved_price: isPriv ? (it?.approved_price ?? "") : (prevRec.items?.[i]?.approved_price ?? "")
+                }))
+              : (prevRec.items || []);
             bucket[idx] = {
-              ...bucket[idx],
+              ...prevRec,
               ...(bodyObj || {}),
               id: editId,
               applicant_sales: sName,
+              review_status: safeStatus,
+              reviewer_name: isPriv ? (bodyObj?.reviewer_name ?? prevRec.reviewer_name ?? "") : (prevRec.reviewer_name || ""),
+              reviewer_comment: isPriv ? (bodyObj?.reviewer_comment ?? prevRec.reviewer_comment ?? "") : (prevRec.reviewer_comment || ""),
+              reviewed_at: isPriv ? (bodyObj?.reviewed_at ?? prevRec.reviewed_at ?? "") : (prevRec.reviewed_at || ""),
+              submitted_at: safeStatus === "審核中" ? (prevRec.submitted_at || nowIso) : (prevRec.submitted_at || ""),
+              items: safeItems,
               updated_at: nowStr
             };
             persistLocalDelta(store);
-            return jsonResponse({ status: "success", id: editId, message: "已更新專案申請單紀錄" });
+            return jsonResponse({
+              status: "success",
+              id: editId,
+              review_status: safeStatus,
+              message: safeStatus === "審核中" ? "已送出專案申請單，等待主管審核" : "已更新專案申請單草稿"
+            });
           }
         }
 
         const newId = computeNextId(allApps);
+        const initReqStatus = String(bodyObj?.review_status || "草稿").trim();
+        const safeInitStatus = isPriv
+          ? (["草稿", "審核中", "已通過", "已退回", "已取消"].includes(initReqStatus) ? initReqStatus : "草稿")
+          : (allowedSalesStatuses.includes(initReqStatus) ? initReqStatus : "草稿");
         const newApp = {
           ...(bodyObj || {}),
           id: newId,
           applicant_sales: sName,
+          review_status: safeInitStatus,
+          reviewer_name: "",
+          reviewer_comment: "",
+          reviewed_at: "",
+          submitted_at: safeInitStatus === "審核中" ? nowIso : "",
           created_at: nowStr,
           updated_at: nowStr
         };
         bucket.unshift(newApp);
         persistLocalDelta(store);
-        return jsonResponse({ status: "success", id: newId, message: "已儲存專案申請單紀錄" });
+        return jsonResponse({
+          status: "success",
+          id: newId,
+          review_status: safeInitStatus,
+          message: safeInitStatus === "審核中" ? "已送出專案申請單，等待主管審核" : "已儲存專案申請單草稿"
+        });
+      }
+
+      if (pathname.startsWith("/api/special-price-apps/") && pathname.endsWith("/review") && upperMethod === "POST") {
+        const parts = pathname.split("/");
+        const appId = parseInt(parts[parts.length - 2], 10);
+        const realSales = getRealLoggedInSalesName();
+        const isAdmin = canAccessAdminConsole();
+        const isRealMgr = isSalesManager(realSales);
+        if (!isAdmin && !isRealMgr) {
+          return jsonResponse({ detail: "權限不足：僅限主管或管理員可審核專案申請單" }, 403);
+        }
+        const sName = normalizeSales(bodyObj?.target_sales || bodyObj?.applicant_sales);
+        if (!isAdmin && getSalespersonRegion(sName) !== getSalespersonRegion(realSales)) {
+          return jsonResponse({ detail: "跨區禁止：僅可審核所屬區域同仁的專案申請單" }, 403);
+        }
+        if (!store.special_price_apps_by_sales) store.special_price_apps_by_sales = {};
+        const bucket = Array.isArray(store.special_price_apps_by_sales[sName]) ? store.special_price_apps_by_sales[sName] : [];
+        const idx = bucket.findIndex(x => Number(x.id) === appId);
+        if (idx < 0) return jsonResponse({ detail: "找不到指定的專案申請單" }, 404);
+
+        const decision = String(bodyObj?.decision || "").trim();
+        const nextStatus = decision === "approve" ? "已通過" : (decision === "reject" ? "已退回" : "審核中");
+        const nowStr = new Date().toISOString().slice(0, 19).replace("T", " ");
+        const nowIso = new Date().toISOString();
+        const targetRec = { ...bucket[idx] };
+        targetRec.review_status = nextStatus;
+        targetRec.reviewer_name = String(bodyObj?.reviewer_name || realSales || "主管");
+        targetRec.reviewer_comment = String(bodyObj?.reviewer_comment || "").trim();
+        targetRec.reviewed_at = nowIso;
+        targetRec.updated_at = nowStr;
+        if (bodyObj?.doc_no !== undefined) targetRec.doc_no = String(bodyObj.doc_no || "").trim();
+        if (bodyObj?.conclusion !== undefined) targetRec.conclusion = String(bodyObj.conclusion || "").trim();
+        if (Array.isArray(bodyObj?.approved_prices) && Array.isArray(targetRec.items)) {
+          targetRec.items = targetRec.items.map((it, i) => {
+            const rawAp = bodyObj.approved_prices[i];
+            if (rawAp === undefined) return it;
+            if (rawAp === "" || rawAp === null) return { ...it, approved_price: "" };
+            const numAp = Number(rawAp);
+            return {
+              ...it,
+              approved_price: Number.isFinite(numAp) && numAp >= 0 ? numAp : (it.approved_price ?? "")
+            };
+          });
+        }
+        bucket[idx] = targetRec;
+        persistLocalDelta(store);
+        return jsonResponse({
+          status: "success",
+          id: appId,
+          review_status: nextStatus,
+          updated_app: targetRec,
+          message: decision === "approve" ? "已核准通過專案申請單" : "已退回專案申請單"
+        });
       }
 
       if (pathname.startsWith("/api/special-price-apps/") && upperMethod === "DELETE") {
@@ -2009,6 +2127,10 @@ document.addEventListener("DOMContentLoaded", () => {
         const bucket = Array.isArray(store.special_price_apps_by_sales[sName]) ? store.special_price_apps_by_sales[sName] : [];
         const idx = bucket.findIndex(x => Number(x.id) === appId);
         if (idx < 0) return jsonResponse({ detail: "找不到指定的專案申請單或無權限刪除" }, 404);
+        const isPriv = canAccessAdminConsole() || isSalesManager(getRealLoggedInSalesName());
+        if (!isPriv && bucket[idx]?.review_status === "已通過") {
+          return jsonResponse({ detail: "已核准通過的專案申請單不可刪除" }, 403);
+        }
         bucket.splice(idx, 1);
         persistLocalDelta(store);
         return jsonResponse({ status: "success", message: "已刪除專案申請單紀錄" });
@@ -3380,6 +3502,9 @@ document.addEventListener("DOMContentLoaded", () => {
       reviewDriverRequest: async (reviewPayload) => {
         return await callCloudGatewayAction("review_driver_request", reviewPayload || {});
       },
+      reviewSpecialPriceApp: async (reviewPayload) => {
+        return await callCloudGatewayAction("review_special_price_app", reviewPayload || {});
+      },
       handoverLocalOfflineData: async (handoverPayload) => {
         const store = await ensureSeedLoaded();
         const srcName = normalizeSales(handoverPayload?.source_sales);
@@ -3597,9 +3722,11 @@ document.addEventListener("DOMContentLoaded", () => {
       // 模式 B：Google 雲端硬碟模式或本機靜態模式
       const handleLocalAndMaybeSyncCloud = async () => {
         const resp = await handleBuiltinApiRequest(parsedUrl, method, bodyObj);
-        if (gwCfg.mode === "cloud_drive" && gwCfg.url && method !== "GET" && resp && resp.ok) {
+        const skipCloudSync = parsedUrl.pathname.endsWith("/review");
+        if (!skipCloudSync && gwCfg.mode === "cloud_drive" && gwCfg.url && method !== "GET" && resp && resp.ok) {
           const affectedSales =
             bodyObj?.sales_name ||
+            bodyObj?.applicant_sales ||
             bodyObj?.owner_sales ||
             parsedUrl.searchParams.get("sales_name") ||
             localStorage.getItem("shihlin_pwa_active_sales") ||
@@ -3811,6 +3938,12 @@ document.addEventListener("DOMContentLoaded", () => {
     const panelReview = document.getElementById("panelDriverReview");
     if (panelReview) {
       panelReview.style.display = isMgr ? "block" : "none";
+    }
+
+    // 4. 控制專案申請主管彙整與審核管理看板顯示
+    const cardMgrSp = document.getElementById("cardManagerSpecialAppsReview");
+    if (cardMgrSp) {
+      cardMgrSp.classList.toggle("hidden", !(isAdmin || (isRealMgr && isMgr)));
     }
   }
 
@@ -4311,6 +4444,9 @@ document.addEventListener("DOMContentLoaded", () => {
     refreshAllSalespersonDependentUIs();
     if (typeof refreshAdminStandardProductsBadge === "function") {
       refreshAdminStandardProductsBadge();
+    }
+    if (typeof window.__shihlinRefreshSpecialPriceModule === "function") {
+      window.__shihlinRefreshSpecialPriceModule({ keepFormValues: true });
     }
   };
 
@@ -7601,6 +7737,276 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  // 萬元輸入安全換算為元（相容底層資料庫與業績預估千元換算，阻擋負數與異常超大值）
+  function parseWanInputToYuan(rawVal) {
+    if (rawVal === undefined || rawVal === null || rawVal === "") return 0;
+    const num = parseFloat(String(rawVal).replace(/,/g, "").trim());
+    if (!Number.isFinite(num) || num <= 0) return 0;
+    const safeWan = Math.min(num, 1000000);
+    return Math.round(safeWan * 10000);
+  }
+
+  // 底層元金額轉為萬元文字顯示（最多兩位小數，自動省略無意義尾數零）
+  function formatYuanAsWanText(yuanVal) {
+    const yuan = Number(yuanVal);
+    if (!Number.isFinite(yuan) || yuan <= 0) return "0 萬元";
+    const wan = Math.round((yuan / 10000) * 100) / 100;
+    return `${wan.toLocaleString("zh-TW", { minimumFractionDigits: 0, maximumFractionDigits: 2 })} 萬元`;
+  }
+
+  function normalizeProjectMatchKey(name) {
+    return String(name || "").trim().toLowerCase().replace(/\s+/g, "");
+  }
+
+  function normalizeSpReviewStatus(rawStatus) {
+    const s = String(rawStatus || "").trim();
+    if (["草稿", "審核中", "已通過", "已退回", "已取消"].includes(s)) return s;
+    return "草稿";
+  }
+
+  function renderSpStatusBadgeHtml(rawStatus) {
+    const status = normalizeSpReviewStatus(rawStatus);
+    const clsMap = {
+      "草稿": "sp-status-draft",
+      "審核中": "sp-status-pending",
+      "已通過": "sp-status-approved",
+      "已退回": "sp-status-rejected",
+      "已取消": "sp-status-cancelled"
+    };
+    return `<span class="sp-status-badge ${clsMap[status] || "sp-status-draft"}">${escapeHtml(status)}</span>`;
+  }
+
+  function buildSpModelSpecText(it) {
+    const m = String(it?.model_no || "").trim();
+    const s = String(it?.spec || "").trim();
+    if (!m && !s) return "";
+    if (!s) return m;
+    if (!m) return s;
+    if (s.toUpperCase().startsWith(m.toUpperCase())) return s;
+    return `${m} ${s}`.trim();
+  }
+
+  function extractSpModelCandidate(it) {
+    const explicit = String(it?.model_no || "").trim();
+    if (explicit) return explicit;
+    const raw = String(it?.model_spec || "").trim();
+    if (!raw) return "";
+    const head = raw.split(/[\s(（]+/)[0];
+    return String(head || raw).trim();
+  }
+
+  function extractProjectNameFromSpecialRec(rec) {
+    if (!rec) return "";
+    if (rec.project_name && String(rec.project_name).trim()) {
+      return String(rec.project_name).trim();
+    }
+    const reason = String(rec.apply_reason || "");
+    const m = reason.match(/案件[:：]\s*([^）)\n]+)/);
+    return m && m[1] ? m[1].trim() : "";
+  }
+
+  function refreshProjectNameSuggestionLists(extraNames = []) {
+    const curSales = localStorage.getItem("shihlin_pwa_active_sales") || localStorage.getItem("saved_display_name") || "";
+    const names = [];
+    const seen = new Set();
+    const pushName = (n) => {
+      const clean = String(n || "").trim();
+      if (!clean) return;
+      const k = normalizeProjectMatchKey(clean);
+      if (!k || seen.has(k)) return;
+      seen.add(k);
+      names.push(clean);
+    };
+    (dealsCache || []).forEach(d => pushName(d?.project_name));
+    (extraNames || []).forEach(n => pushName(n));
+    try {
+      fetch(`/api/quotations?sales_name=${encodeURIComponent(curSales)}&latest_only=true`)
+        .then(r => (r.ok ? r.json() : []))
+        .then(qList => {
+          (Array.isArray(qList) ? qList : []).forEach(q => pushName(q?.project_name));
+          const optHtml = names.slice(0, 120).map(n => `<option value="${escapeHtml(n)}"></option>`).join("");
+          const dlSp = document.getElementById("spProjectNameSuggestions");
+          const dlQuote = document.getElementById("quoteProjectNameSuggestions");
+          if (dlSp) dlSp.innerHTML = optHtml;
+          if (dlQuote) dlQuote.innerHTML = optHtml;
+        })
+        .catch(() => {});
+    } catch (e) {}
+    const optHtml = names.slice(0, 120).map(n => `<option value="${escapeHtml(n)}"></option>`).join("");
+    const dlSp = document.getElementById("spProjectNameSuggestions");
+    const dlQuote = document.getElementById("quoteProjectNameSuggestions");
+    if (dlSp) dlSp.innerHTML = optHtml;
+    if (dlQuote) dlQuote.innerHTML = optHtml;
+  }
+
+  let lastQuoteAutoMatchKey = "";
+
+  async function autoMatchAndFillQuoteItemsByProject(projectName, customerName = "", opts = {}) {
+    const key = normalizeProjectMatchKey(projectName);
+    if (!key) return false;
+    if (!opts.force && lastQuoteAutoMatchKey === key && !opts.fromLauncher) return false;
+    lastQuoteAutoMatchKey = key;
+
+    const curSales = localStorage.getItem("shihlin_pwa_active_sales") || localStorage.getItem("saved_display_name") || "";
+    const custKey = normalizeProjectMatchKey(customerName);
+
+    let sourceType = "";
+    let sourceLabel = "";
+    let rawMatchedItems = [];
+
+    // 1. 優先查詢本人名下同案件專案申請單
+    try {
+      const rSp = await fetch(`/api/special-price-apps?sales_name=${encodeURIComponent(curSales)}`);
+      if (rSp.ok) {
+        const spList = await rSp.json();
+        const candidates = (Array.isArray(spList) ? spList : []).filter(sp => {
+          const pName = extractProjectNameFromSpecialRec(sp);
+          const hasItems = Array.isArray(sp?.items) && sp.items.some(it => it && (it.model_spec || it.model_no));
+          return hasItems && normalizeProjectMatchKey(pName) === key;
+        });
+        if (candidates.length > 0) {
+          candidates.sort((a, b) => {
+            const aCust = custKey && normalizeProjectMatchKey(a.dealer_or_direct) === custKey ? 1 : 0;
+            const bCust = custKey && normalizeProjectMatchKey(b.dealer_or_direct) === custKey ? 1 : 0;
+            if (aCust !== bCust) return bCust - aCust;
+            return String(b.updated_at || b.apply_date || "").localeCompare(String(a.updated_at || a.apply_date || ""));
+          });
+          const pickedSp = candidates[0];
+          sourceType = "special";
+          sourceLabel = `專案申請單「${extractProjectNameFromSpecialRec(pickedSp)}」`;
+          rawMatchedItems = (pickedSp.items || []).filter(it => it && (it.model_spec || it.model_no));
+        }
+      }
+    } catch (e) {}
+
+    // 2. 若無同案件專案申請單，再查詢本人名下同案件最新報價單
+    if (rawMatchedItems.length === 0) {
+      try {
+        const rQ = await fetch(`/api/quotations?sales_name=${encodeURIComponent(curSales)}&latest_only=true`);
+        if (rQ.ok) {
+          const qList = await rQ.json();
+          const qCandidates = (Array.isArray(qList) ? qList : []).filter(q =>
+            q &&
+            normalizeProjectMatchKey(q.project_name) === key &&
+            (!currentBaseQuoteNo || q.quote_no !== currentBaseQuoteNo)
+          );
+          if (qCandidates.length > 0) {
+            qCandidates.sort((a, b) => {
+              const aCust = custKey && normalizeProjectMatchKey(a.customer_name) === custKey ? 1 : 0;
+              const bCust = custKey && normalizeProjectMatchKey(b.customer_name) === custKey ? 1 : 0;
+              if (aCust !== bCust) return bCust - aCust;
+              return (Number(b.id) || 0) - (Number(a.id) || 0);
+            });
+            const pickedQ = qCandidates[0];
+            const rDet = await fetch(`/api/quotations/${encodeURIComponent(pickedQ.quote_no)}?sales_name=${encodeURIComponent(curSales)}`);
+            if (rDet.ok) {
+              const det = await rDet.json();
+              const qItems = (Array.isArray(det?.items) ? det.items : []).filter(it =>
+                it && (it.model_no || it.spec) && String(it.item_type || "") !== "subtotal"
+              );
+              if (qItems.length > 0) {
+                sourceType = "quote";
+                sourceLabel = `報價單 ${pickedQ.quote_no}`;
+                rawMatchedItems = qItems;
+              }
+            }
+          }
+        }
+      } catch (e) {}
+    }
+
+    if (rawMatchedItems.length === 0) return false;
+
+    const existingRows = Array.from(document.querySelectorAll("#itemsContainer .item-row"));
+    const allBlank = existingRows.length === 0 || existingRows.every(r => !(document.getElementById(`${r.id}-code`)?.value || "").trim());
+    if (!allBlank && !opts.force) {
+      const ok = await promptConfirmDeleteCustomer({
+        title: "自動帶入同案件規格明細",
+        message: `偵測到同案件的${sourceLabel}共有 ${rawMatchedItems.length} 項規格明細，是否帶入並覆蓋目前報價明細？`,
+        confirmText: "帶入規格",
+        danger: false
+      });
+      if (!ok) return false;
+    }
+
+    let preparedItems = [];
+    if (sourceType === "special") {
+      let maps = { exactMap: new Map(), skeletonMap: new Map() };
+      try {
+        if (typeof buildImportProductLookupMaps === "function") {
+          maps = await buildImportProductLookupMaps();
+        }
+      } catch (e) {}
+
+      preparedItems = rawMatchedItems.map(it => {
+        const candModel = extractSpModelCandidate(it);
+        const qtyVal = Math.max(1, parseInt(it.qty, 10) || 1);
+        const preferredPrice = [it.approved_price, it.hope_unit, it.shihlin_unit]
+          .map(v => (v !== "" && v !== undefined && v !== null ? parseFloat(v) : NaN))
+          .find(v => Number.isFinite(v) && v > 0) || 0;
+
+        let matched = null;
+        if (typeof matchSingleImportItemWithMaps === "function") {
+          matched = matchSingleImportItemWithMaps({
+            model_no: candModel,
+            spec: String(it.spec || it.model_spec || "").trim(),
+            final_unit_price: preferredPrice,
+            quantity: qtyVal
+          }, maps);
+        }
+
+        const finalModel = matched?.model_no || candModel || String(it.model_spec || "").trim();
+        const finalSpec = String(it.spec || matched?.spec || it.model_spec || finalModel).trim();
+        const dealerP = Number(matched?.dealer_price) || 0;
+        const unitP = preferredPrice > 0 ? preferredPrice : (Number(matched?.final_unit_price) || dealerP || 0);
+        const discPct = dealerP > 0 && unitP > 0
+          ? Math.round((unitP / dealerP) * 10000) / 100
+          : (matched?.discount_pct ?? (finalModel ? 100 : ""));
+
+        return {
+          model_no: finalModel,
+          spec: finalSpec,
+          stock_qty: matched?.stock_qty ?? null,
+          dealer_price: dealerP,
+          discount_pct: discPct,
+          final_unit_price: unitP,
+          quantity: qtyVal,
+          note_lead_time: "",
+          is_special: Boolean(matched?.is_special)
+        };
+      });
+    } else {
+      preparedItems = rawMatchedItems.map(it => ({
+        model_no: it.model_no || "",
+        spec: it.spec || "",
+        stock_qty: it.stock_qty ?? null,
+        dealer_price: Number(it.dealer_price) || 0,
+        discount_pct: it.discount_pct ?? "",
+        final_unit_price: Number(it.final_unit_price) || 0,
+        quantity: Math.max(1, parseInt(it.quantity, 10) || 1),
+        note_lead_time: it.note_lead_time || "",
+        is_special: Boolean(it.is_special)
+      }));
+    }
+
+    const desktopBody = document.getElementById("quoteDesktopTableBody");
+    const itemsContainer = document.getElementById("itemsContainer");
+    if (desktopBody) desktopBody.innerHTML = "";
+    if (itemsContainer) itemsContainer.innerHTML = "";
+    quoteItemCount = 0;
+
+    preparedItems.forEach(item => {
+      addBlankItem(item, { skipRecalc: true });
+    });
+    refreshItemIndices();
+    calculateTotal();
+    if (typeof resetExcelTableEngineState === "function") {
+      resetExcelTableEngineState();
+    }
+    showAuthToast(`已從${sourceLabel}自動帶入 ${preparedItems.length} 項產品規格`);
+    return true;
+  }
+
   function launchQuoteFromDeal(targetDeal) {
     if (!targetDeal) return;
     switchPage(navItemQuotes, panelQuotes);
@@ -7624,6 +8030,9 @@ document.addEventListener("DOMContentLoaded", () => {
       updateQuoteNoPreview();
     }
     showAuthToast(`已將案件「${targetDeal.project_name}」帶入新建報價單表頭`);
+    if (targetDeal.project_name) {
+      autoMatchAndFillQuoteItemsByProject(targetDeal.project_name, targetDeal.customer_name || "", { fromLauncher: true });
+    }
   }
 
   function launchSpecialFromDeal(targetDeal) {
@@ -7655,7 +8064,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const previewRows = list.slice(0, 5);
     listEl.innerHTML = previewRows.map(d => {
       const dealId = Number(d.id) || 0;
-      const amtText = `$${Number(d.est_amount || 0).toLocaleString()}`;
+      const amtText = formatYuanAsWanText(d.est_amount || 0);
       const dateText = escapeHtml(d.est_deal_date || "未設定日期");
       const endUserHtml = d.end_user_name ? `<span>業主：${escapeHtml(d.end_user_name)}</span>` : "";
       return `
@@ -7703,18 +8112,37 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     try {
       const curSales = localStorage.getItem("shihlin_pwa_active_sales") || localStorage.getItem("saved_display_name") || "";
-      const resp = await fetch(`/api/deals?sales_name=${encodeURIComponent(curSales)}`);
+      const [resp, spResp] = await Promise.all([
+        fetch(`/api/deals?sales_name=${encodeURIComponent(curSales)}`),
+        fetch(`/api/special-price-apps?sales_name=${encodeURIComponent(curSales)}`).catch(() => null)
+      ]);
       if (!resp.ok) throw new Error("讀取案件失敗");
       const deals = await resp.json();
       dealsCache = Array.isArray(deals) ? deals : [];
+      const spList = (spResp && spResp.ok) ? await spResp.json() : [];
+      const spByDealId = new Map();
+      const spByProjKey = new Map();
+      (Array.isArray(spList) ? spList : []).forEach(sp => {
+        if (!sp) return;
+        const dId = Number(sp.deal_id) || 0;
+        if (dId > 0 && !spByDealId.has(dId)) spByDealId.set(dId, sp);
+        const pKey = normalizeProjectMatchKey(extractProjectNameFromSpecialRec(sp));
+        if (pKey && !spByProjKey.has(pKey)) spByProjKey.set(pKey, sp);
+      });
       renderHomeQuickDealsPreview();
+      refreshProjectNameSuggestionLists();
 
       if (dealsCache.length === 0) {
         dealsTableBody.innerHTML = '<tr><td colspan="8" style="text-align:center; color:var(--text-tertiary); padding:16px;">目前尚無進行中案件，可於上方日報勾選升格為專案案件建立。</td></tr>';
         return;
       }
 
-      dealsTableBody.innerHTML = dealsCache.map(d => `
+      dealsTableBody.innerHTML = dealsCache.map(d => {
+        const linkedSp = spByDealId.get(Number(d.id)) || spByProjKey.get(normalizeProjectMatchKey(d.project_name)) || null;
+        const spBadge = linkedSp
+          ? `<div style="margin-top:4px;">專案：${renderSpStatusBadgeHtml(linkedSp.review_status)}</div>`
+          : "";
+        return `
         <tr>
           <td style="font-family:monospace;">#${Number(d.id) || ""}</td>
           <td>
@@ -7723,9 +8151,9 @@ document.addEventListener("DOMContentLoaded", () => {
           </td>
           <td>${escapeHtml(d.project_name)}</td>
           <td><span class="status-pill warning">${escapeHtml(d.comp_brand || "無")}</span></td>
-          <td style="font-family:monospace; font-weight:bold; color:var(--color-accent);">$${Number(d.est_amount || 0).toLocaleString()}</td>
+          <td style="font-family:monospace; font-weight:bold; color:var(--color-accent);">${escapeHtml(formatYuanAsWanText(d.est_amount || 0))}</td>
           <td style="font-family:monospace;">${escapeHtml(d.est_deal_date || "-")}</td>
-          <td><span class="status-pill success">${escapeHtml(d.stage || "報價推進中")}</span></td>
+          <td><span class="status-pill success">${escapeHtml(d.stage || "報價推進中")}</span>${spBadge}</td>
           <td style="text-align:center; white-space:nowrap;">
             <button type="button" class="fluent-btn btn-deal-launch-quote" data-deal-id="${Number(d.id) || 0}" style="height:28px; min-height:28px; padding:0 8px; font-size:11px; margin-right:4px;">
               發起報價
@@ -7735,7 +8163,8 @@ document.addEventListener("DOMContentLoaded", () => {
             </button>
           </td>
         </tr>
-      `).join("");
+      `;
+      }).join("");
 
       dealsTableBody.querySelectorAll(".btn-deal-launch-quote").forEach(btn => {
         btn.addEventListener("click", () => {
@@ -7779,7 +8208,7 @@ document.addEventListener("DOMContentLoaded", () => {
         industry_type: document.getElementById("inputIndustry")?.value,
         product_series: document.getElementById("inputProductSeries")?.value,
         est_quarter: document.getElementById("inputEstQuarter")?.value,
-        est_scale: parseFloat(document.getElementById("inputEstScale")?.value) || 0,
+        est_scale: parseWanInputToYuan(document.getElementById("inputEstScale")?.value),
 
         create_deal: checkCreateDeal ? checkCreateDeal.checked : false,
         project_name: document.getElementById("inputProjectName")?.value.trim(),
@@ -7791,7 +8220,7 @@ document.addEventListener("DOMContentLoaded", () => {
         shihlin_annual_wan: shihlinWanRaw !== "" ? (parseFloat(shihlinWanRaw) || 0) : "",
         comp_annual_wan: compWanRaw !== "" ? (parseFloat(compWanRaw) || 0) : "",
         est_deal_date: document.getElementById("inputEstDealDate")?.value,
-        est_amount: parseFloat(document.getElementById("inputEstDealAmount")?.value) || 0
+        est_amount: parseWanInputToYuan(document.getElementById("inputEstDealAmount")?.value)
       };
 
       if (payload.create_deal && !payload.project_name) {
@@ -10587,6 +11016,9 @@ document.addEventListener("DOMContentLoaded", () => {
               projInput.value = selectedDeal.project_name || selectedDeal.name || "";
             }
             showAuthToast(`已關聯案件「${selectedDeal.project_name || selectedDeal.name}」`);
+            if (projInput && projInput.value.trim()) {
+              autoMatchAndFillQuoteItemsByProject(projInput.value.trim(), selectedDeal.customer_name || "", { fromLauncher: true });
+            }
           } else {
             showAuthToast("商機編號不正確");
           }
@@ -10614,7 +11046,22 @@ document.addEventListener("DOMContentLoaded", () => {
       crmSelect.addEventListener("change", () => {
         const val = crmSelect.value;
         const projInput = document.getElementById("quoteProjectName");
-        if (projInput && val) projInput.value = val;
+        if (projInput && val) {
+          projInput.value = val;
+          const selectedOpt = crmSelect.options[crmSelect.selectedIndex];
+          const custVal = selectedOpt?.getAttribute("data-cust") || "";
+          autoMatchAndFillQuoteItemsByProject(val, custVal, { fromLauncher: true });
+        }
+      });
+    }
+
+    const quoteProjectInputEl = document.getElementById("quoteProjectName");
+    if (quoteProjectInputEl) {
+      quoteProjectInputEl.addEventListener("change", () => {
+        const pName = quoteProjectInputEl.value.trim();
+        if (!pName) return;
+        const cName = (document.getElementById("quoteCustomerInput")?.value || document.getElementById("customerName")?.value || "").trim();
+        autoMatchAndFillQuoteItemsByProject(pName, cName);
       });
     }
 
@@ -19577,8 +20024,41 @@ document.addEventListener("DOMContentLoaded", () => {
 
     <div class="help-changelog-card">
       <div class="help-changelog-header">
-        <span class="help-changelog-ver">PWA ${SYSTEM_APP_VERSION}（2026-12-03）｜雲端守門員領先指標權限強化與異常訊息保護</span>
-        <span class="help-changelog-tag">最新版本・後端權限與防呆強化</span>
+        <span class="help-changelog-ver">PWA ${SYSTEM_APP_VERSION}（2026-12-03）｜預估金額萬元化、報價與專案單同案件雙向帶入規格、主管專案申請彙整審核</span>
+        <span class="help-changelog-tag">最新版本・業務效率與主管管理升級</span>
+      </div>
+      <div class="help-changelog-grid">
+        <div class="help-changelog-row">
+          <div class="help-changelog-label">【修改背景與解決痛點】</div>
+          1. 日報表單中的「預估案件總金額」與「預估潛在規模」原標示為（元）且步進鎖死為 10000，導致輸入如 1900 萬元時遭瀏覽器阻擋。<br>
+          2. 業務在報價單或專案申請單輸入相同案件名稱時，原本需重複手打產品型號與規格，缺少同案件自動帶入規格的連動機制。<br>
+          3. 專案申請單原先僅有單純儲存紀錄，一般業務送出後主管缺乏統一彙整看板與核准／退回狀態管理，無法確認各案件申請與通過狀況。
+        </div>
+        <div class="help-changelog-row">
+          <div class="help-changelog-label">【異動檔案與核心函式／模組】</div>
+          1. <code>web/index.html</code> &amp; <code>web/css/style.css</code>：將預估金額與潛在規模欄位改標示（萬元）並解除步進鎖定；於專案單新增案件名稱輸入欄、草稿／送審雙按鈕與狀態欄；新增主管專屬「主管專案申請彙整與審核管理」看板（<code>#cardManagerSpecialAppsReview</code>）與審核對話盒（<code>#modalReviewSpecialApp</code>），並於尾端新增狀態徽章與看板樣式。<br>
+          2. <code>web/js/app.js</code>：新增萬元換算函式 <code>parseWanInputToYuan</code> 與 <code>formatYuanAsWanText</code>；新增雙向同案件帶入函式 <code>autoMatchAndFillQuoteItemsByProject</code> 與 <code>autoMatchAndFillSpItemsByProject</code>；擴充 <code>initSpecialPriceApplicationModule</code> 支援草稿／送審狀態追蹤、主管彙整統計、決裁價格審核與 CSV 彙整報表匯出；同步強化本地虛擬 API 路由 <code>/api/special-price-apps/{id}/review</code> 與權限防竄改鎖。<br>
+          3. <code>cloud_backend/cloud_gateway.gs</code>：<code>doPost</code> 新增 <code>review_special_price_app</code> 路由與 <code>handleReviewSpecialPriceApp</code>（含 <code>LockService</code> 排隊鎖與跨區檢查），並於 <code>handleSyncSalesData</code> 鎖定一般業務不可篡改審核結果或覆寫已通過單據。<br>
+          4. <code>web/sw.js</code> &amp; <code>server.py</code>：同步版本號與快取參數至 <code>v1.1.12</code>（<code>20261203_v1_1_12</code>）。
+        </div>
+        <div class="help-changelog-row">
+          <div class="help-changelog-label">【商業計算與資安防呆規則】</div>
+          1. <strong>萬元換算相容性</strong>：畫面輸入與顯示皆為「萬元」，存入底層資料維持「元」（<code>Math.round(wan * 10000)</code>，安全上限 1,000,000 萬元且擋負數），確保歷史案件金額與業績預估（除以 1,000 轉千元）完全精準相容。<br>
+          2. <strong>同案件雙向帶入保護</strong>：僅查詢本人名下之同案件報價單或專案申請單，絕不跨人搜尋；若目標明細表已有資料，一律彈出 Fluent 確認對話盒詢問是否覆蓋。<br>
+          3. <strong>專案審核權限與防竄改鎖</strong>：一般業務僅能送出草稿、審核中或已取消狀態，不可自行標記已通過或修改決裁價格，且已通過之專案單不可再被一般業務覆寫或刪除；區域主管僅可檢視與審核所屬營運區域同仁的申請單。
+        </div>
+        <div class="help-changelog-row">
+          <div class="help-changelog-label">【接手人員後續維護注意事項】</div>
+          1. 本次異動了 <code>cloud_backend/cloud_gateway.gs</code>，請務必將最新程式碼貼入 Google Apps Script 專案並於「管理部署作業」建立新版本發布，主管雲端審核與防竄改鎖定才會正式生效。<br>
+          2. 舊版已存專案申請單若缺少 <code>review_status</code>，系統自動視為「草稿」，業務可點「載入編輯」補填案件名稱後點「送出專案申請」。
+        </div>
+      </div>
+    </div>
+
+    <div class="help-changelog-card">
+      <div class="help-changelog-header">
+        <span class="help-changelog-ver">PWA v1.1.11（2026-12-03）｜雲端守門員領先指標權限強化與異常訊息保護</span>
+        <span class="help-changelog-tag">歷史版本・後端權限與防呆強化</span>
       </div>
       <div class="help-changelog-grid">
         <div class="help-changelog-row">
@@ -25043,6 +25523,10 @@ document.addEventListener("DOMContentLoaded", () => {
     const selQuickCust = document.getElementById("selSpQuickPickCust");
 
     const inEditId = document.getElementById("spHiddenEditingId");
+    const inDealId = document.getElementById("spHiddenDealId");
+    const inReviewStatus = document.getElementById("spHiddenReviewStatus");
+    const statusNoticeBanner = document.getElementById("spFormStatusNoticeBanner");
+    const inProjName = document.getElementById("spInputProjectName");
     const inDocNo = document.getElementById("spInputDocNo");
     const inFaxTo = document.getElementById("spInputFaxTo");
     const inUnit = document.getElementById("spInputUnit");
@@ -25066,11 +25550,38 @@ document.addEventListener("DOMContentLoaded", () => {
     const rocEndHint = document.getElementById("spRocEndHint");
     const lblSummary = document.getElementById("spSubtotalSummaryText");
 
+    const cardMgrBoard = document.getElementById("cardManagerSpecialAppsReview");
+    const mgrKpiStrip = document.getElementById("mgrSpKpiStrip");
+    const mgrTableBody = document.getElementById("mgrSpTableBody");
+    const selMgrStatus = document.getElementById("selMgrSpFilterStatus");
+    const selMgrSales = document.getElementById("selMgrSpFilterSales");
+    const inMgrSearch = document.getElementById("inputMgrSpSearch");
+
     if (!tableBody) return;
 
     let spHistoryCache = [];
     let spQuotesDropdownCache = [];
+    let mgrAllAppsCache = [];
     let pendingDeleteSpId = null;
+    let activeReviewingSpRecord = null;
+    let lastSpAutoMatchKey = "";
+
+    function updateFormStatusNotice(rec) {
+      if (!statusNoticeBanner) return;
+      const st = normalizeSpReviewStatus(rec?.review_status || inReviewStatus?.value || "草稿");
+      if (!inEditId?.value && st === "草稿") {
+        statusNoticeBanner.classList.add("hidden");
+        statusNoticeBanner.innerHTML = "";
+        return;
+      }
+      const reviewerPart = rec?.reviewer_name ? `｜審核主管：${escapeHtml(rec.reviewer_name)}` : "";
+      const commentPart = rec?.reviewer_comment ? `｜審核意見：${escapeHtml(rec.reviewer_comment)}` : "";
+      const lockHint = (st === "已通過" && !canAccessAdminConsole() && !isSalesManager(getRealLoggedInSalesName()))
+        ? "（此申請單已核准鎖定，如需變更請按「清空新建」另提新單）"
+        : "";
+      statusNoticeBanner.classList.remove("hidden");
+      statusNoticeBanner.innerHTML = `目前申請狀態：${renderSpStatusBadgeHtml(st)}${reviewerPart}${commentPart} ${escapeHtml(lockHint)}`;
+    }
 
     function updateRocDateBadges() {
       if (rocApplyHint && inApplyDate) {
@@ -25120,9 +25631,22 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     }
 
+    function isSpItemsTableBlank() {
+      const trs = Array.from(tableBody.querySelectorAll("tr.sp-item-tr"));
+      return trs.every(tr => {
+        const m = tr.querySelector(".sp-in-model")?.value.trim() || "";
+        const q = tr.querySelector(".sp-in-qty")?.value.trim() || "";
+        const su = tr.querySelector(".sp-in-sl-unit")?.value.trim() || "";
+        const hu = tr.querySelector(".sp-in-hp-unit")?.value.trim() || "";
+        return !m && !q && !su && !hu;
+      });
+    }
+
     function createSpItemRow(rowObj = {}, rowNumber = 1) {
       const tr = document.createElement("tr");
       tr.className = "sp-item-tr";
+      if (rowObj.model_no) tr.dataset.modelNo = String(rowObj.model_no);
+      if (rowObj.spec) tr.dataset.spec = String(rowObj.spec);
       const valOrBlank = v => (v !== undefined && v !== null && v !== "" ? escapeHtml(String(v)) : "");
       tr.innerHTML = `
         <td class="sp-col-idx" style="text-align:center; font-weight:600;">${rowNumber}</td>
@@ -25143,6 +25667,13 @@ document.addEventListener("DOMContentLoaded", () => {
         const inp = tr.querySelector(`.${cls}`);
         if (inp) inp.addEventListener("input", recalcSpTableTotals);
       });
+      const modelInput = tr.querySelector(".sp-in-model");
+      if (modelInput) {
+        modelInput.addEventListener("input", () => {
+          delete tr.dataset.modelNo;
+          delete tr.dataset.spec;
+        });
+      }
       const btnClr = tr.querySelector(".sp-btn-clear-row");
       if (btnClr) {
         btnClr.addEventListener("click", () => {
@@ -25150,6 +25681,8 @@ document.addEventListener("DOMContentLoaded", () => {
             tr.remove();
           } else {
             tr.querySelectorAll("input").forEach(inp => { inp.value = ""; });
+            delete tr.dataset.modelNo;
+            delete tr.dataset.spec;
           }
           recalcSpTableTotals();
         });
@@ -25175,6 +25708,9 @@ document.addEventListener("DOMContentLoaded", () => {
       const nextYearStr = nextYear.toISOString().split("T")[0];
 
       if (inEditId) inEditId.value = "";
+      if (inDealId) inDealId.value = "";
+      if (inReviewStatus) inReviewStatus.value = "草稿";
+      if (inProjName) inProjName.value = "";
       if (inDocNo) inDocNo.value = "";
       if (inFaxTo) inFaxTo.value = "";
       if (inUnit) inUnit.value = `${curReg}營業處`;
@@ -25195,12 +25731,14 @@ document.addEventListener("DOMContentLoaded", () => {
       if (selDeal) selDeal.value = "";
       if (selQuote) selQuote.value = "";
       if (selQuickCust) selQuickCust.value = "";
+      lastSpAutoMatchKey = "";
 
+      updateFormStatusNotice(null);
       updateRocDateBadges();
       renderSpItemRows([]);
     }
 
-    function collectSpecialFormPayload() {
+    function collectSpecialFormPayload(overrideStatus = null) {
       const curSales = localStorage.getItem("shihlin_pwa_active_sales") || localStorage.getItem("saved_display_name") || "";
       const items = [];
       let hopeSubtotal = 0;
@@ -25223,7 +25761,7 @@ document.addEventListener("DOMContentLoaded", () => {
           hopeSubtotal += Math.round(qty * hpUnit);
         }
 
-        items.push({
+        const itemObj = {
           model_spec: modelSpec,
           qty,
           shihlin_unit: slUnit,
@@ -25231,12 +25769,20 @@ document.addEventListener("DOMContentLoaded", () => {
           hope_unit: hpUnit,
           hope_to_owner: hpOwnerRaw !== "" ? Math.max(0, parseFloat(hpOwnerRaw) || 0) : "",
           approved_price: appRaw !== "" ? Math.max(0, parseFloat(appRaw) || 0) : ""
-        });
+        };
+        if (tr.dataset.modelNo) itemObj.model_no = tr.dataset.modelNo;
+        if (tr.dataset.spec) itemObj.spec = tr.dataset.spec;
+        items.push(itemObj);
       });
+
+      const currentStatus = normalizeSpReviewStatus(overrideStatus || inReviewStatus?.value || "草稿");
 
       return {
         id: inEditId && inEditId.value ? parseInt(inEditId.value, 10) : null,
+        deal_id: inDealId && inDealId.value ? parseInt(inDealId.value, 10) : null,
+        project_name: inProjName?.value.trim() || "",
         applicant_sales: curSales,
+        review_status: currentStatus,
         doc_no: inDocNo?.value.trim() || "",
         fax_to: inFaxTo?.value.trim() || "",
         unit: inUnit?.value.trim() || "",
@@ -25261,6 +25807,9 @@ document.addEventListener("DOMContentLoaded", () => {
     function fillSpecialFormFromRecord(rec) {
       if (!rec) return;
       if (inEditId) inEditId.value = rec.id ? String(rec.id) : "";
+      if (inDealId) inDealId.value = rec.deal_id ? String(rec.deal_id) : "";
+      if (inReviewStatus) inReviewStatus.value = normalizeSpReviewStatus(rec.review_status);
+      if (inProjName) inProjName.value = extractProjectNameFromSpecialRec(rec);
       if (inDocNo) inDocNo.value = rec.doc_no || "";
       if (inFaxTo) inFaxTo.value = rec.fax_to || "";
       if (inUnit) inUnit.value = rec.unit || `${getCurrentRegion()}營業處`;
@@ -25278,8 +25827,394 @@ document.addEventListener("DOMContentLoaded", () => {
       if (inValidStart && rec.valid_start) inValidStart.value = rec.valid_start;
       if (inValidEnd && rec.valid_end) inValidEnd.value = rec.valid_end;
       if (inConclusion) inConclusion.value = rec.conclusion || "";
+      updateFormStatusNotice(rec);
       updateRocDateBadges();
       renderSpItemRows(Array.isArray(rec.items) ? rec.items : []);
+    }
+
+    async function autoMatchAndFillSpItemsByProject(projectName, customerName = "", opts = {}) {
+      const key = normalizeProjectMatchKey(projectName);
+      if (!key) return false;
+      if (!opts.force && !opts.fromLauncher && lastSpAutoMatchKey === key) return false;
+      lastSpAutoMatchKey = key;
+
+      const curSales = localStorage.getItem("shihlin_pwa_active_sales") || localStorage.getItem("saved_display_name") || "";
+      const custKey = normalizeProjectMatchKey(customerName);
+
+      try {
+        let qList = spQuotesDropdownCache;
+        if (!Array.isArray(qList) || qList.length === 0) {
+          const rQ = await fetch(`/api/quotations?sales_name=${encodeURIComponent(curSales)}&latest_only=true`);
+          if (rQ.ok) {
+            qList = await rQ.json();
+            spQuotesDropdownCache = Array.isArray(qList) ? qList : [];
+          }
+        }
+        const candidates = (Array.isArray(qList) ? qList : []).filter(q =>
+          q && normalizeProjectMatchKey(q.project_name) === key
+        );
+        if (candidates.length === 0) return false;
+
+        candidates.sort((a, b) => {
+          const aCust = custKey && normalizeProjectMatchKey(a.customer_name) === custKey ? 1 : 0;
+          const bCust = custKey && normalizeProjectMatchKey(b.customer_name) === custKey ? 1 : 0;
+          if (aCust !== bCust) return bCust - aCust;
+          return (Number(b.id) || 0) - (Number(a.id) || 0);
+        });
+        const pickedQ = candidates[0];
+        const rDet = await fetch(`/api/quotations/${encodeURIComponent(pickedQ.quote_no)}?sales_name=${encodeURIComponent(curSales)}`);
+        if (!rDet.ok) return false;
+        const det = await rDet.json();
+        const hdr = det.header || det;
+        const qItems = (Array.isArray(det.items) ? det.items : []).filter(it =>
+          it && (it.model_no || it.spec) && String(it.item_type || "") !== "subtotal"
+        );
+        if (qItems.length === 0) return false;
+
+        if (!isSpItemsTableBlank() && !opts.force) {
+          const ok = await promptConfirmDeleteCustomer({
+            title: "自動帶入同案件報價規格",
+            message: `偵測到同案件的報價單「${pickedQ.quote_no}」共有 ${qItems.length} 項產品明細，是否帶入並覆蓋目前明細？`,
+            confirmText: "帶入規格",
+            danger: false
+          });
+          if (!ok) return false;
+        }
+
+        const mappedItems = qItems.map(it => ({
+          model_no: it.model_no || "",
+          spec: it.spec || "",
+          model_spec: buildSpModelSpecText(it),
+          qty: Number(it.quantity) || 1,
+          shihlin_unit: Number(it.dealer_price) || "",
+          shihlin_to_owner: "",
+          hope_unit: Number(it.final_unit_price) || "",
+          hope_to_owner: "",
+          approved_price: ""
+        }));
+
+        if (inDealer && !inDealer.value.trim() && hdr.customer_name) {
+          inDealer.value = hdr.customer_name;
+        }
+        if (selQuote && Array.from(selQuote.options).some(o => o.value === pickedQ.quote_no)) {
+          selQuote.value = pickedQ.quote_no;
+        }
+        renderSpItemRows(mappedItems);
+        showAuthToast(`已從同案件報價單「${pickedQ.quote_no}」自動帶入 ${mappedItems.length} 項品名規格`);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function getFilteredManagerSpecialApps() {
+      const statusFilter = selMgrStatus?.value || "ALL";
+      const salesFilter = selMgrSales?.value || "ALL";
+      const kw = (inMgrSearch?.value || "").trim().toLowerCase();
+      return (mgrAllAppsCache || []).filter(rec => {
+        const st = normalizeSpReviewStatus(rec.review_status);
+        if (statusFilter !== "ALL" && st !== statusFilter) return false;
+        if (salesFilter !== "ALL" && String(rec.applicant_sales || "") !== salesFilter) return false;
+        if (kw) {
+          const pName = extractProjectNameFromSpecialRec(rec);
+          const hay = [
+            rec.applicant_sales,
+            pName,
+            rec.doc_no,
+            rec.dealer_or_direct,
+            rec.end_user_comp,
+            rec.reviewer_comment
+          ].map(v => String(v || "").toLowerCase()).join(" ");
+          if (!hay.includes(kw)) return false;
+        }
+        return true;
+      });
+    }
+
+    function renderManagerSpecialAppsBoard() {
+      if (!cardMgrBoard || !mgrTableBody) return;
+      const isPriv = canAccessAdminConsole() || (isSalesManager(getRealLoggedInSalesName()) && isSalesManager(localStorage.getItem("shihlin_pwa_active_sales") || ""));
+      cardMgrBoard.classList.toggle("hidden", !isPriv);
+      if (!isPriv) return;
+
+      const total = mgrAllAppsCache.length;
+      const cntPending = mgrAllAppsCache.filter(x => normalizeSpReviewStatus(x.review_status) === "審核中").length;
+      const cntApproved = mgrAllAppsCache.filter(x => normalizeSpReviewStatus(x.review_status) === "已通過").length;
+      const cntRejected = mgrAllAppsCache.filter(x => normalizeSpReviewStatus(x.review_status) === "已退回").length;
+      const reviewedDenom = cntPending + cntApproved + cntRejected;
+      const passRate = reviewedDenom > 0 ? Math.round((cntApproved / reviewedDenom) * 100) : 0;
+      const totalYuan = mgrAllAppsCache.reduce((sum, x) => sum + (Number(x.target_subtotal) || 0), 0);
+
+      if (mgrKpiStrip) {
+        mgrKpiStrip.innerHTML = `
+          <div class="mgr-sp-kpi-card">
+            <span class="mgr-sp-kpi-label">總申請件數</span>
+            <span class="mgr-sp-kpi-val">${total} 件</span>
+          </div>
+          <div class="mgr-sp-kpi-card">
+            <span class="mgr-sp-kpi-label">待主管審核</span>
+            <span class="mgr-sp-kpi-val" style="color:#B45309;">${cntPending} 件</span>
+          </div>
+          <div class="mgr-sp-kpi-card">
+            <span class="mgr-sp-kpi-label">已通過核准</span>
+            <span class="mgr-sp-kpi-val" style="color:var(--color-success);">${cntApproved} 件</span>
+          </div>
+          <div class="mgr-sp-kpi-card">
+            <span class="mgr-sp-kpi-label">已退回修改</span>
+            <span class="mgr-sp-kpi-val" style="color:var(--color-danger);">${cntRejected} 件</span>
+          </div>
+          <div class="mgr-sp-kpi-card">
+            <span class="mgr-sp-kpi-label">審核通過率</span>
+            <span class="mgr-sp-kpi-val">${passRate}%</span>
+          </div>
+          <div class="mgr-sp-kpi-card">
+            <span class="mgr-sp-kpi-label">申請希望總額</span>
+            <span class="mgr-sp-kpi-val" style="color:var(--color-accent);">${escapeHtml(formatYuanAsWanText(totalYuan))}</span>
+          </div>
+        `;
+      }
+
+      if (selMgrSales) {
+        const prevVal = selMgrSales.value || "ALL";
+        const salesNames = Array.from(new Set(mgrAllAppsCache.map(x => String(x.applicant_sales || "").trim()).filter(Boolean)));
+        selMgrSales.innerHTML = `<option value="ALL">全部業務人員</option>` +
+          salesNames.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join("");
+        if (salesNames.includes(prevVal)) selMgrSales.value = prevVal;
+      }
+
+      const filtered = getFilteredManagerSpecialApps();
+      if (filtered.length === 0) {
+        mgrTableBody.innerHTML = `<tr><td colspan="8" style="text-align:center; color:var(--text-tertiary); padding:18px;">目前篩選條件下無專案申請單紀錄</td></tr>`;
+        return;
+      }
+
+      mgrTableBody.innerHTML = filtered.map((rec, idx) => {
+        const reg = getSalespersonRegion(rec.applicant_sales || "");
+        const pName = extractProjectNameFromSpecialRec(rec) || "-";
+        const itemCount = Array.isArray(rec.items) ? rec.items.length : 0;
+        const stHtml = renderSpStatusBadgeHtml(rec.review_status);
+        const docHint = rec.doc_no ? `<div style="font-size:0.75rem; font-family:monospace; color:var(--text-secondary);">單號：${escapeHtml(rec.doc_no)}</div>` : "";
+        const cmtHint = rec.reviewer_comment ? `<div style="font-size:0.75rem; color:var(--text-secondary); margin-top:2px;">${escapeHtml(rec.reviewer_name || "")}：${escapeHtml(rec.reviewer_comment)}</div>` : "";
+        return `
+          <tr>
+            <td style="font-family:monospace;">${escapeHtml(rec.apply_date || "-")}</td>
+            <td><strong>${escapeHtml(rec.applicant_sales || "-")}</strong></td>
+            <td>${escapeHtml(reg)}</td>
+            <td>${escapeHtml(pName)}</td>
+            <td>
+              <strong>${escapeHtml(rec.dealer_or_direct || "-")}</strong>
+              ${rec.end_user_comp ? `<div style="font-size:0.76rem; color:var(--text-secondary);">業主：${escapeHtml(rec.end_user_comp)}</div>` : ""}
+            </td>
+            <td style="font-family:monospace;">
+              <div>${itemCount} 項</div>
+              <div style="font-weight:700; color:var(--color-accent);">$${Number(rec.target_subtotal || 0).toLocaleString("zh-TW")}</div>
+            </td>
+            <td>${stHtml}${docHint}${cmtHint}</td>
+            <td style="text-align:center; white-space:nowrap;">
+              <button type="button" class="fluent-btn btn-mgr-sp-preview" data-idx="${idx}" style="height:28px; min-height:28px; padding:0 8px; font-size:11px;">檢視</button>
+              <button type="button" class="fluent-btn primary btn-mgr-sp-review" data-idx="${idx}" style="height:28px; min-height:28px; padding:0 8px; font-size:11px;">審核處理</button>
+            </td>
+          </tr>
+        `;
+      }).join("");
+
+      mgrTableBody.querySelectorAll(".btn-mgr-sp-preview").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const rec = filtered[parseInt(btn.getAttribute("data-idx") || "-1", 10)];
+          if (rec) renderSpecialAppA4Preview(rec);
+        });
+      });
+
+      mgrTableBody.querySelectorAll(".btn-mgr-sp-review").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const rec = filtered[parseInt(btn.getAttribute("data-idx") || "-1", 10)];
+          if (rec) openSpecialAppReviewModal(rec);
+        });
+      });
+    }
+
+    async function loadManagerSpecialAppsBoard(forceCloudPull = false) {
+      const isAdmin = canAccessAdminConsole();
+      const realSales = getRealLoggedInSalesName();
+      const activeSales = localStorage.getItem("shihlin_pwa_active_sales") || realSales;
+      const isPriv = isAdmin || (isSalesManager(realSales) && isSalesManager(activeSales));
+      if (!isPriv) {
+        mgrAllAppsCache = [];
+        if (cardMgrBoard) cardMgrBoard.classList.add("hidden");
+        return;
+      }
+      if (cardMgrBoard) cardMgrBoard.classList.remove("hidden");
+
+      try {
+        const cfg = typeof getGatewayConfig === "function" ? getGatewayConfig() : { mode: "local" };
+        if (forceCloudPull && cfg.mode === "cloud_drive" && window.__shihlinDataGateway?.pullWorkspace) {
+          await window.__shihlinDataGateway.pullWorkspace("ALL", false);
+        }
+        const r = await fetch("/api/special-price-apps?sales_name=ALL");
+        const list = r.ok ? await r.json() : [];
+        const myRegion = getSalespersonRegion(realSales);
+        mgrAllAppsCache = (Array.isArray(list) ? list : []).filter(item => {
+          if (!item) return false;
+          if (isAdmin) return true;
+          return getSalespersonRegion(item.applicant_sales || "") === myRegion;
+        });
+        renderManagerSpecialAppsBoard();
+      } catch (err) {
+        if (mgrTableBody) {
+          mgrTableBody.innerHTML = `<tr><td colspan="8" style="text-align:center; color:var(--color-danger); padding:18px;">載入主管彙整清單失敗：${escapeHtml(err.message)}</td></tr>`;
+        }
+      }
+    }
+
+    function openSpecialAppReviewModal(rec) {
+      const modal = document.getElementById("modalReviewSpecialApp");
+      const metaBox = document.getElementById("mgrReviewSpMetaBox");
+      const itemsBody = document.getElementById("mgrReviewSpItemsBody");
+      const inReviewDocNo = document.getElementById("mgrReviewSpDocNo");
+      const inReviewComment = document.getElementById("mgrReviewSpComment");
+      if (!modal || !metaBox || !itemsBody) return;
+
+      activeReviewingSpRecord = rec;
+      const pName = extractProjectNameFromSpecialRec(rec) || "-";
+      metaBox.innerHTML = `
+        <div><strong>申請業務：</strong>${escapeHtml(rec.applicant_sales || "-")}（${escapeHtml(getSalespersonRegion(rec.applicant_sales || ""))}）</div>
+        <div><strong>目前狀態：</strong>${renderSpStatusBadgeHtml(rec.review_status)}</div>
+        <div><strong>案件名稱：</strong>${escapeHtml(pName)}</div>
+        <div><strong>申請日期：</strong>${escapeHtml(rec.apply_date || "-")}</div>
+        <div><strong>經銷商 / 客戶：</strong>${escapeHtml(rec.dealer_or_direct || "-")}</div>
+        <div><strong>使用業主：</strong>${escapeHtml(rec.end_user_comp || "-")}</div>
+        <div class="mgr-sp-review-meta-full"><strong>申請原因說明：</strong>${escapeHtml(rec.apply_reason || "-")}</div>
+      `;
+
+      const items = Array.isArray(rec.items) ? rec.items : [];
+      if (items.length === 0) {
+        itemsBody.innerHTML = `<tr><td colspan="6" style="text-align:center; color:var(--text-tertiary); padding:14px;">此申請單尚未填寫品項明細</td></tr>`;
+      } else {
+        itemsBody.innerHTML = items.map((it, idx) => `
+          <tr>
+            <td style="text-align:center;">${idx + 1}</td>
+            <td>${escapeHtml(it.model_spec || it.model_no || "-")}</td>
+            <td style="text-align:right; font-family:monospace;">${it.qty !== "" && it.qty !== undefined ? Number(it.qty).toLocaleString("zh-TW") : "-"}</td>
+            <td style="text-align:right; font-family:monospace;">${it.shihlin_unit !== "" && it.shihlin_unit !== undefined ? Number(it.shihlin_unit).toLocaleString("zh-TW") : "-"}</td>
+            <td style="text-align:right; font-family:monospace;">${it.hope_unit !== "" && it.hope_unit !== undefined ? Number(it.hope_unit).toLocaleString("zh-TW") : "-"}</td>
+            <td>
+              <input type="number" class="form-control mgr-review-approved-price" data-item-idx="${idx}" min="0" step="any"
+                value="${it.approved_price !== "" && it.approved_price !== undefined ? escapeHtml(String(it.approved_price)) : (it.hope_unit !== "" && it.hope_unit !== undefined ? escapeHtml(String(it.hope_unit)) : "")}"
+                placeholder="輸入決裁價" />
+            </td>
+          </tr>
+        `).join("");
+      }
+
+      if (inReviewDocNo) inReviewDocNo.value = rec.doc_no || "";
+      if (inReviewComment) inReviewComment.value = rec.reviewer_comment || "";
+      modal.classList.remove("hidden");
+    }
+
+    async function submitManagerSpecialAppReview(decision) {
+      if (!activeReviewingSpRecord) return;
+      const rec = activeReviewingSpRecord;
+      const inReviewDocNo = document.getElementById("mgrReviewSpDocNo");
+      const inReviewComment = document.getElementById("mgrReviewSpComment");
+      const commentVal = inReviewComment?.value.trim() || "";
+      const docNoVal = inReviewDocNo?.value.trim() || "";
+
+      if (decision === "reject" && !commentVal) {
+        showAuthToast("退回專案申請單時，請填寫退回原因與修改建議");
+        inReviewComment?.focus();
+        return;
+      }
+
+      const approvedPrices = Array.from(document.querySelectorAll("#mgrReviewSpItemsBody .mgr-review-approved-price"))
+        .map(inp => {
+          const raw = inp.value.trim();
+          if (raw === "") return "";
+          const n = parseFloat(raw);
+          return Number.isFinite(n) && n >= 0 ? n : "";
+        });
+
+      const payload = {
+        target_sales: rec.applicant_sales || "",
+        app_id: rec.id,
+        decision,
+        doc_no: docNoVal,
+        reviewer_comment: commentVal,
+        conclusion: commentVal,
+        approved_prices: approvedPrices
+      };
+
+      const btnApp = document.getElementById("btnApproveReviewSp");
+      const btnRej = document.getElementById("btnRejectReviewSp");
+      if (btnApp) btnApp.disabled = true;
+      if (btnRej) btnRej.disabled = true;
+
+      try {
+        const cfg = typeof getGatewayConfig === "function" ? getGatewayConfig() : { mode: "local" };
+        if (cfg.mode === "cloud_drive" && cfg.url && window.__shihlinDataGateway?.reviewSpecialPriceApp) {
+          await window.__shihlinDataGateway.reviewSpecialPriceApp(payload);
+        }
+        const localResp = await fetch(`/api/special-price-apps/${encodeURIComponent(rec.id)}/review`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const localRes = await localResp.json();
+        if (!localResp.ok) {
+          throw new Error(localRes.detail || localRes.message || "寫入審核狀態失敗");
+        }
+        document.getElementById("modalReviewSpecialApp")?.classList.add("hidden");
+        activeReviewingSpRecord = null;
+        await loadSpDropdownOptionsAndHistory();
+        await loadManagerSpecialAppsBoard(false);
+        if (typeof loadDeals === "function") loadDeals();
+        showAuthToast(decision === "approve" ? "已核准通過專案申請單" : "已退回專案申請單");
+      } catch (err) {
+        showAuthToast(`審核作業失敗：${err.message}`);
+      } finally {
+        if (btnApp) btnApp.disabled = false;
+        if (btnRej) btnRej.disabled = false;
+      }
+    }
+
+    function exportManagerSpecialAppsCsv() {
+      const list = getFilteredManagerSpecialApps();
+      if (list.length === 0) {
+        showAuthToast("目前沒有可匯出的專案申請紀錄");
+        return;
+      }
+      const csvCell = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
+      let csv = "\uFEFF";
+      csv += "申請日期,業務員,營運區域,專案單編號,案件名稱,經銷商/直接客戶,使用業主,品項數,希望總金額(元),申請狀態,審核主管,審核時間,審核意見\n";
+      list.forEach(rec => {
+        const reg = getSalespersonRegion(rec.applicant_sales || "");
+        const pName = extractProjectNameFromSpecialRec(rec);
+        const cnt = Array.isArray(rec.items) ? rec.items.length : 0;
+        const st = normalizeSpReviewStatus(rec.review_status);
+        csv += [
+          csvCell(rec.apply_date || ""),
+          csvCell(rec.applicant_sales || ""),
+          csvCell(reg),
+          csvCell(rec.doc_no || ""),
+          csvCell(pName),
+          csvCell(rec.dealer_or_direct || ""),
+          csvCell(rec.end_user_comp || ""),
+          cnt,
+          Number(rec.target_subtotal || 0),
+          csvCell(st),
+          csvCell(rec.reviewer_name || ""),
+          csvCell(rec.reviewed_at || ""),
+          csvCell(rec.reviewer_comment || "")
+        ].join(",") + "\n";
+      });
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+      const todayStr = new Date().toISOString().split("T")[0];
+      const fileName = `士林FA專案申請彙整報表_${todayStr}.csv`;
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = fileName;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      showAuthToast(`已匯出彙整報表：${fileName}`);
     }
 
     async function loadSpDropdownOptionsAndHistory() {
@@ -25320,7 +26255,7 @@ document.addEventListener("DOMContentLoaded", () => {
             spQuotesDropdownCache = Array.isArray(qList) ? qList : [];
             selQuote.innerHTML = `<option value="">-- 選擇報價單自動帶入品名與數量 --</option>` +
               spQuotesDropdownCache.slice(0, 80).map(q =>
-                `<option value="${escapeHtml(q.quote_no)}">${escapeHtml(q.quote_no)}｜${escapeHtml(q.customer_name)}（$${Number(q.subtotal || 0).toLocaleString()}）</option>`
+                `<option value="${escapeHtml(q.quote_no)}">${escapeHtml(q.quote_no)}｜${escapeHtml(q.customer_name)}${q.project_name ? `｜${escapeHtml(q.project_name)}` : ""}（$${Number(q.subtotal || 0).toLocaleString()}）</option>`
               ).join("");
           }
         } catch (e) {}
@@ -25332,24 +26267,40 @@ document.addEventListener("DOMContentLoaded", () => {
           const rHist = await fetch(`/api/special-price-apps?sales_name=${encodeURIComponent(curSales)}`);
           const hList = rHist.ok ? await rHist.json() : [];
           spHistoryCache = Array.isArray(hList) ? hList : [];
+          const extraProjNames = spHistoryCache.map(x => extractProjectNameFromSpecialRec(x)).filter(Boolean);
+          refreshProjectNameSuggestionLists(extraProjNames);
+
           if (spHistoryCache.length === 0) {
-            historyBody.innerHTML = `<tr><td colspan="7" style="text-align:center; color:var(--text-tertiary); padding:18px;">尚無已儲存的專案申請單紀錄</td></tr>`;
+            historyBody.innerHTML = `<tr><td colspan="8" style="text-align:center; color:var(--text-tertiary); padding:18px;">尚無已儲存的專案申請單紀錄</td></tr>`;
           } else {
-            historyBody.innerHTML = spHistoryCache.map(rec => `
+            const isPriv = canAccessAdminConsole() || isSalesManager(getRealLoggedInSalesName());
+            historyBody.innerHTML = spHistoryCache.map(rec => {
+              const st = normalizeSpReviewStatus(rec.review_status);
+              const pName = extractProjectNameFromSpecialRec(rec) || "-";
+              const cmtHtml = rec.reviewer_comment ? `<div style="font-size:0.75rem; color:var(--text-secondary); margin-top:2px;">${escapeHtml(rec.reviewer_name || "")}：${escapeHtml(rec.reviewer_comment)}</div>` : "";
+              const delBtnHtml = (st === "已通過" && !isPriv)
+                ? `<span style="font-size:11px; color:var(--text-tertiary); margin-left:4px;">已核准鎖定</span>`
+                : `<button type="button" class="fluent-btn danger btn-sp-del" data-sp-id="${Number(rec.id)}" style="height:28px; min-height:28px; padding:0 8px; font-size:11px;">刪除</button>`;
+              return `
               <tr>
                 <td style="font-family:monospace;">${escapeHtml(rec.apply_date || "-")}</td>
                 <td style="font-family:monospace;">${escapeHtml(rec.doc_no || "待核發")}</td>
+                <td>${escapeHtml(pName)}</td>
                 <td><strong>${escapeHtml(rec.dealer_or_direct || "-")}</strong></td>
                 <td>${escapeHtml(rec.end_user_comp || "-")}</td>
-                <td style="text-align:center;">${Array.isArray(rec.items) ? rec.items.length : 0} 項</td>
-                <td style="font-family:monospace; font-weight:700; color:var(--color-accent);">$${Number(rec.target_subtotal || 0).toLocaleString("zh-TW")}</td>
+                <td style="font-family:monospace;">
+                  <div>${Array.isArray(rec.items) ? rec.items.length : 0} 項</div>
+                  <div style="font-weight:700; color:var(--color-accent);">$${Number(rec.target_subtotal || 0).toLocaleString("zh-TW")}</div>
+                </td>
+                <td>${renderSpStatusBadgeHtml(st)}${cmtHtml}</td>
                 <td style="text-align:center; white-space:nowrap;">
                   <button type="button" class="fluent-btn btn-sp-load" data-sp-id="${Number(rec.id)}" style="height:28px; min-height:28px; padding:0 8px; font-size:11px;">載入編輯</button>
                   <button type="button" class="fluent-btn primary btn-sp-dl-xlsx" data-sp-id="${Number(rec.id)}" style="height:28px; min-height:28px; padding:0 8px; font-size:11px;">Excel</button>
-                  <button type="button" class="fluent-btn danger btn-sp-del" data-sp-id="${Number(rec.id)}" style="height:28px; min-height:28px; padding:0 8px; font-size:11px;">刪除</button>
+                  ${delBtnHtml}
                 </td>
               </tr>
-            `).join("");
+            `;
+            }).join("");
 
             historyBody.querySelectorAll(".btn-sp-load").forEach(btn => {
               btn.addEventListener("click", () => {
@@ -25383,6 +26334,8 @@ document.addEventListener("DOMContentLoaded", () => {
           }
         } catch (e) {}
       }
+
+      loadManagerSpecialAppsBoard(false);
     }
 
     function downloadSpecialAppXlsxFile(docData) {
@@ -25577,6 +26530,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
     function applyDealToSpForm(dealObj) {
       if (!dealObj) return;
+      if (inDealId) inDealId.value = dealObj.id ? String(dealObj.id) : "";
+      if (inProjName && dealObj.project_name) inProjName.value = dealObj.project_name;
       if (inDealer) inDealer.value = dealObj.customer_name || "";
       if (inEndComp) inEndComp.value = dealObj.end_user_name || dealObj.customer_name || "";
       if (inEndInd) inEndInd.value = dealObj.end_user_industry || "";
@@ -25598,6 +26553,27 @@ document.addEventListener("DOMContentLoaded", () => {
         txtReason.value = `${ownerLabel}${indPart}${compPart}擬以士林FA產品專案替代（案件：${dealObj.project_name || ""}），敬請支援專案價格。`;
       }
       showAuthToast(`已從案件「${dealObj.project_name}」自動帶入客戶與競爭情資`);
+      if (dealObj.project_name) {
+        autoMatchAndFillSpItemsByProject(dealObj.project_name, dealObj.customer_name || "", { fromLauncher: true });
+      }
+    }
+
+    if (inProjName) {
+      inProjName.addEventListener("change", () => {
+        const pName = inProjName.value.trim();
+        if (!pName) return;
+        const pKey = normalizeProjectMatchKey(pName);
+        const matchedDeal = (dealsCache || []).find(d => normalizeProjectMatchKey(d.project_name) === pKey);
+        if (matchedDeal) {
+          if (inDealId && !inDealId.value) inDealId.value = String(matchedDeal.id || "");
+          if (inDealer && !inDealer.value.trim() && matchedDeal.customer_name) inDealer.value = matchedDeal.customer_name;
+          if (inEndComp && !inEndComp.value.trim() && (matchedDeal.end_user_name || matchedDeal.customer_name)) {
+            inEndComp.value = matchedDeal.end_user_name || matchedDeal.customer_name;
+          }
+          if (inEndInd && !inEndInd.value.trim() && matchedDeal.end_user_industry) inEndInd.value = matchedDeal.end_user_industry;
+        }
+        autoMatchAndFillSpItemsByProject(pName, inDealer?.value.trim() || "");
+      });
     }
 
     window.__shihlinLoadDealIntoSpecialForm = (dealObj) => {
@@ -25634,13 +26610,18 @@ document.addEventListener("DOMContentLoaded", () => {
           const qDetail = await r.json();
           const hdr = qDetail.header || qDetail;
           const qItems = Array.isArray(qDetail.items) ? qDetail.items : [];
+          if (inProjName && !inProjName.value.trim() && hdr.project_name) {
+            inProjName.value = hdr.project_name;
+          }
           if (inDealer && !inDealer.value.trim() && hdr.customer_name) {
             inDealer.value = hdr.customer_name;
           }
           const mappedItems = qItems
             .filter(it => it && (it.model_no || it.spec) && String(it.item_type || "") !== "subtotal")
             .map(it => ({
-              model_spec: it.model_no || it.spec || "",
+              model_no: it.model_no || "",
+              spec: it.spec || "",
+              model_spec: buildSpModelSpecText(it),
               qty: Number(it.quantity) || 1,
               shihlin_unit: Number(it.dealer_price) || "",
               shihlin_to_owner: "",
@@ -25666,8 +26647,14 @@ document.addEventListener("DOMContentLoaded", () => {
       showAuthToast("已清空表單，可建立新專案申請單");
     });
 
-    document.getElementById("btnSpSaveRecord")?.addEventListener("click", async () => {
-      const data = collectSpecialFormPayload();
+    async function saveOrSubmitSpecialApp(targetStatus) {
+      const data = collectSpecialFormPayload(targetStatus);
+      const isPriv = canAccessAdminConsole() || isSalesManager(getRealLoggedInSalesName());
+      const prevStatus = normalizeSpReviewStatus(inReviewStatus?.value || "草稿");
+      if (!isPriv && prevStatus === "已通過") {
+        showAuthToast("此專案申請單已核准通過並鎖定，請點「清空新建」另提新單");
+        return;
+      }
       if (!data.dealer_or_direct) {
         showAuthToast("請填寫「經銷商 / 直接客戶」");
         inDealer?.focus();
@@ -25678,6 +26665,19 @@ document.addEventListener("DOMContentLoaded", () => {
         txtReason?.focus();
         return;
       }
+      if (targetStatus === "審核中") {
+        if (!Array.isArray(data.items) || data.items.length === 0) {
+          showAuthToast("送出專案申請前，請至少填寫一項「品名規格」明細");
+          return;
+        }
+        const ok = await promptConfirmDeleteCustomer({
+          title: "送出專案申請供主管審核",
+          message: `確定要送出「${data.project_name || data.dealer_or_direct}」的專案申請單（共 ${data.items.length} 項）供主管審核嗎？`,
+          confirmText: "確認送出",
+          danger: false
+        });
+        if (!ok) return;
+      }
       try {
         const r = await fetch("/api/special-price-apps", {
           method: "POST",
@@ -25687,11 +26687,24 @@ document.addEventListener("DOMContentLoaded", () => {
         const res = await r.json();
         if (!r.ok) throw new Error(res.detail || "儲存失敗");
         if (inEditId && res.id) inEditId.value = String(res.id);
+        const savedStatus = normalizeSpReviewStatus(res.review_status || data.review_status);
+        if (inReviewStatus) inReviewStatus.value = savedStatus;
+        updateFormStatusNotice({ review_status: savedStatus });
         await loadSpDropdownOptionsAndHistory();
-        showAuthToast(res.message || "已儲存專案申請單紀錄");
+        if (typeof loadDeals === "function") loadDeals();
+        showAuthToast(res.message || (savedStatus === "審核中" ? "已送出專案申請，等待主管審核" : "已儲存專案申請草稿"));
       } catch (err) {
         showAuthToast(`儲存失敗：${err.message}`);
       }
+    }
+
+    document.getElementById("btnSpSaveRecord")?.addEventListener("click", () => {
+      const curStatus = normalizeSpReviewStatus(inReviewStatus?.value || "草稿");
+      saveOrSubmitSpecialApp(curStatus === "審核中" ? "審核中" : "草稿");
+    });
+
+    document.getElementById("btnSpSubmitApproval")?.addEventListener("click", () => {
+      saveOrSubmitSpecialApp("審核中");
     });
 
     document.getElementById("btnSpExportExcel")?.addEventListener("click", async () => {
@@ -25702,7 +26715,9 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
       // 匯出同時自動留存紀錄至本人專案單歷史
-      if (data.apply_reason) {
+      const isPriv = canAccessAdminConsole() || isSalesManager(getRealLoggedInSalesName());
+      const curStatus = normalizeSpReviewStatus(inReviewStatus?.value || "草稿");
+      if (data.apply_reason && (isPriv || curStatus !== "已通過")) {
         try {
           const r = await fetch("/api/special-price-apps", {
             method: "POST",
@@ -25716,6 +26731,25 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       downloadSpecialAppXlsxFile(data);
     });
+
+    // 綁定主管彙整看板篩選、同步、匯出與審核對話盒按鈕
+    selMgrStatus?.addEventListener("change", renderManagerSpecialAppsBoard);
+    selMgrSales?.addEventListener("change", renderManagerSpecialAppsBoard);
+    inMgrSearch?.addEventListener("input", renderManagerSpecialAppsBoard);
+    document.getElementById("btnMgrSpRefresh")?.addEventListener("click", async () => {
+      await loadManagerSpecialAppsBoard(true);
+      showAuthToast("已重新同步主管專案申請彙整清單");
+    });
+    document.getElementById("btnMgrSpExportCsv")?.addEventListener("click", exportManagerSpecialAppsCsv);
+
+    const closeReviewSpModal = () => {
+      activeReviewingSpRecord = null;
+      document.getElementById("modalReviewSpecialApp")?.classList.add("hidden");
+    };
+    document.getElementById("btnCloseReviewSpModal")?.addEventListener("click", closeReviewSpModal);
+    document.getElementById("btnCancelReviewSp")?.addEventListener("click", closeReviewSpModal);
+    document.getElementById("btnApproveReviewSp")?.addEventListener("click", () => submitManagerSpecialAppReview("approve"));
+    document.getElementById("btnRejectReviewSp")?.addEventListener("click", () => submitManagerSpecialAppReview("reject"));
 
     document.getElementById("btnSpPreviewPrint")?.addEventListener("click", () => {
       const data = collectSpecialFormPayload();

@@ -205,6 +205,10 @@ function doPost(e) {
       return handleReviewDriverRequest(auth, req);
     }
 
+    if (action === "review_special_price_app") {
+      return handleReviewSpecialPriceApp(auth, req);
+    }
+
     return createJsonOutput({
       status: "error",
       code: 400,
@@ -1301,11 +1305,10 @@ function handleSyncSalesData(auth, req) {
       "daily_reports",
       "opportunities",
       "deals",
-      "special_price_apps",
       "sales_forecasts"
     ];
     if (scope.isAdmin || scope.isManager) {
-      listKeys.push("driver_metrics", "driver_requests");
+      listKeys.push("special_price_apps", "driver_metrics", "driver_requests");
     }
     for (var k = 0; k < listKeys.length; k++) {
       var keyName = listKeys[k];
@@ -1319,8 +1322,74 @@ function handleSyncSalesData(auth, req) {
       }
     }
 
-    // 一般業務不可直接覆寫領先指標目標、28 天鎖定或審核狀態，亦不可自行新增項目；僅允許回報既有項目實績與新增待審申請
+    // 一般業務不可直接覆寫專案申請單審核狀態／主管審核紀錄／已通過單據，亦不可竄改領先指標目標或審核狀態
     if (!scope.isAdmin && !scope.isManager) {
+      if (Array.isArray(incoming.special_price_apps)) {
+        var existingSpApps = Array.isArray(currentCloud.special_price_apps) ? currentCloud.special_price_apps : [];
+        if (incoming.special_price_apps.length === 0 && existingSpApps.length > 0 && allowEmptyKeys.indexOf("special_price_apps") === -1) {
+          protectedEmptyKeys.push("special_price_apps");
+        } else {
+          var existingSpMap = {};
+          for (var es = 0; es < existingSpApps.length; es++) {
+            var eSp = existingSpApps[es];
+            if (eSp && eSp.id !== undefined && eSp.id !== null) {
+              existingSpMap[String(eSp.id)] = eSp;
+            }
+          }
+          var allowedSalesStatuses = ["草稿", "審核中", "已取消"];
+          var mergedSpApps = [];
+          var seenSpIds = {};
+          // 先強制保留雲端原本已通過核准之申請單（一般業務不可修改或刪除）
+          for (var ap = 0; ap < existingSpApps.length; ap++) {
+            var apObj = existingSpApps[ap];
+            if (apObj && apObj.review_status === "已通過") {
+              mergedSpApps.push(apObj);
+              if (apObj.id !== undefined && apObj.id !== null) {
+                seenSpIds[String(apObj.id)] = true;
+              }
+            }
+          }
+          var nowSpIso = new Date().toISOString();
+          for (var is = 0; is < incoming.special_price_apps.length; is++) {
+            var incSp = incoming.special_price_apps[is];
+            if (!incSp || typeof incSp !== "object") continue;
+            var spIdStr = (incSp.id !== undefined && incSp.id !== null) ? String(incSp.id) : "";
+            if (spIdStr && seenSpIds[spIdStr]) {
+              continue;
+            }
+            var prevSp = spIdStr ? (existingSpMap[spIdStr] || null) : null;
+            if (prevSp && prevSp.review_status === "已通過") {
+              continue;
+            }
+            var reqStatus = String(incSp.review_status || "草稿").trim();
+            var safeStatus = allowedSalesStatuses.indexOf(reqStatus) !== -1
+              ? reqStatus
+              : (prevSp && prevSp.review_status ? prevSp.review_status : "草稿");
+            var safeItems = Array.isArray(incSp.items)
+              ? incSp.items.map(function(it, idx) {
+                  var prevIt = (prevSp && Array.isArray(prevSp.items) && prevSp.items[idx]) ? prevSp.items[idx] : null;
+                  return Object.assign({}, it || {}, {
+                    approved_price: prevIt && prevIt.approved_price !== undefined ? prevIt.approved_price : ""
+                  });
+                })
+              : [];
+            var safeSp = Object.assign({}, incSp, {
+              applicant_sales: targetSales,
+              review_status: safeStatus,
+              reviewer_name: prevSp ? String(prevSp.reviewer_name || "") : "",
+              reviewer_comment: prevSp ? String(prevSp.reviewer_comment || "") : "",
+              reviewed_at: prevSp ? String(prevSp.reviewed_at || "") : "",
+              submitted_at: (safeStatus === "審核中")
+                ? ((prevSp && prevSp.submitted_at) ? String(prevSp.submitted_at) : nowSpIso)
+                : (prevSp && prevSp.submitted_at ? String(prevSp.submitted_at) : ""),
+              items: safeItems
+            });
+            mergedSpApps.push(safeSp);
+            if (spIdStr) seenSpIds[spIdStr] = true;
+          }
+          currentCloud.special_price_apps = mergedSpApps;
+        }
+      }
       if (Array.isArray(incoming.driver_metrics)) {
         var existingMetrics = Array.isArray(currentCloud.driver_metrics) ? currentCloud.driver_metrics : [];
         if (existingMetrics.length > 0) {
@@ -2346,6 +2415,122 @@ function handleReviewDriverRequest(auth, req) {
       target_sales: targetSales,
       driver_metrics: targetBucket.driver_metrics,
       driver_requests: targetBucket.driver_requests
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * 主管／管理員專用：核准通過或退回同仁之士林FA專案申請單，並可填入專案單編號與各品項決裁價格
+ */
+function handleReviewSpecialPriceApp(auth, req) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) {
+    return createJsonOutput({
+      status: "error",
+      code: 429,
+      msg: "[系統忙碌] 雲端鎖定排隊中，請稍候再試。"
+    });
+  }
+
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var folders = ensureCloudFolderStructure();
+    var existingSettings = readJsonFileInFolder(folders.sharedFolder, "system_settings.json", {});
+    var liveRoster = readFullRosterFromRegionalSheets(props, { useCache: true });
+    var liveSettings = buildSharedSettingsFromRoster(existingSettings, liveRoster);
+    var scope = getUserAuthorizedScope(auth, liveSettings);
+
+    if (!scope.isAdmin && !scope.isManager) {
+      return createJsonOutput({
+        status: "error",
+        code: 403,
+        msg: "[權限不足] 僅限系統管理員或授權區域主管可審核專案申請單。"
+      });
+    }
+
+    var targetSales = String(req.target_sales || "").trim();
+    var appId = String(req.app_id || "").trim();
+    var decision = String(req.decision || "").trim();
+    var comment = String(req.reviewer_comment || "").trim();
+
+    if (!targetSales || !appId || (decision !== "approve" && decision !== "reject" && decision !== "pending")) {
+      return createJsonOutput({
+        status: "error",
+        code: 400,
+        msg: "[參數錯誤] 缺少申請業務姓名、專案單 ID 或有效審核動作。"
+      });
+    }
+
+    if (!scope.isAdmin && getSalespersonRegionInSettings(targetSales, liveSettings) !== scope.region) {
+      return createJsonOutput({
+        status: "error",
+        code: 403,
+        msg: "[跨區禁止] 區域主管僅可審核所屬區域（「" + scope.region + "」）同仁之專案申請單。"
+      });
+    }
+
+    var targetFile = sanitizeSalesFileName(targetSales);
+    var targetBucket = readJsonFileInFolder(folders.salesFolder, targetFile, createEmptySalesBucket(targetSales));
+    if (!Array.isArray(targetBucket.special_price_apps)) targetBucket.special_price_apps = [];
+
+    var matched = null;
+    for (var i = 0; i < targetBucket.special_price_apps.length; i++) {
+      var item = targetBucket.special_price_apps[i];
+      if (item && String(item.id) === appId) {
+        matched = item;
+        break;
+      }
+    }
+
+    if (!matched) {
+      return createJsonOutput({
+        status: "error",
+        code: 404,
+        msg: "雲端檔案找不到對應的專案申請單紀錄，可能已被刪除或尚未同步。"
+      });
+    }
+
+    var nowIso = new Date().toISOString();
+    var statusLabel = "審核中";
+    if (decision === "approve") statusLabel = "已通過";
+    else if (decision === "reject") statusLabel = "已退回";
+
+    matched.review_status = statusLabel;
+    matched.reviewer_name = auth.salesName;
+    matched.reviewer_comment = comment;
+    matched.reviewed_at = nowIso;
+
+    if (req.doc_no !== undefined) {
+      matched.doc_no = String(req.doc_no || "").trim();
+    }
+    if (req.conclusion !== undefined) {
+      matched.conclusion = String(req.conclusion || "").trim();
+    }
+    if (Array.isArray(req.approved_prices) && Array.isArray(matched.items)) {
+      for (var pIdx = 0; pIdx < matched.items.length && pIdx < req.approved_prices.length; pIdx++) {
+        var rawAp = req.approved_prices[pIdx];
+        if (rawAp === "" || rawAp === null || rawAp === undefined) {
+          matched.items[pIdx].approved_price = "";
+        } else {
+          var numAp = Number(rawAp);
+          if (!isNaN(numAp) && isFinite(numAp) && numAp >= 0) {
+            matched.items[pIdx].approved_price = numAp;
+          }
+        }
+      }
+    }
+
+    targetBucket.updated_at = nowIso;
+    writeJsonFileInFolder(folders.salesFolder, targetFile, targetBucket);
+
+    return createJsonOutput({
+      status: "ok",
+      msg: decision === "approve" ? "已核准通過專案申請單並寫入雲端。" : (decision === "reject" ? "已退回專案申請單並通知業務修正。" : "已將專案單狀態更新為審核中。"),
+      target_sales: targetSales,
+      updated_app: matched,
+      special_price_apps: targetBucket.special_price_apps
     });
   } finally {
     lock.releaseLock();

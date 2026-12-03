@@ -16,7 +16,7 @@
   <link rel="apple-touch-icon" href="apple-touch-icon-v2.png" />
 
   <!-- 核心微軟現代辦公風格樣式表 (相對路徑支援 GitHub Pages) -->
-  <link rel="stylesheet" href="css/style.css?v=20261203_v1_1_11" />
+  <link rel="stylesheet" href="css/style.css?v=20261203_v1_1_12" />
 
   <!-- Google Identity Services 官方驗證腳本 -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
@@ -501,8 +501,8 @@
                     </select>
                   </div>
                   <div class="form-group">
-                    <label class="form-label">預估潛在規模 (元)</label>
-                    <input id="inputEstScale" type="number" class="form-control" value="0" step="10000" />
+                    <label class="form-label">預估潛在規模 (萬元)</label>
+                    <input id="inputEstScale" type="number" class="form-control" value="" placeholder="如：150" min="0" step="any" />
                   </div>
                 </div>
               </div>
@@ -569,8 +569,8 @@
                       data-target-input="inputEstDealDate">請選擇日期 ▼</button>
                   </div>
                   <div class="form-group">
-                    <label class="form-label">預估案件總金額 (元)</label>
-                    <input id="inputEstDealAmount" type="number" class="form-control" value="0" min="0" step="10000" />
+                    <label class="form-label">預估案件總金額 (萬元)</label>
+                    <input id="inputEstDealAmount" type="number" class="form-control" value="" placeholder="如：150" min="0" step="any" />
                   </div>
                 </div>
               </div>
@@ -642,7 +642,7 @@
                   <th style="width:180px;">客戶名稱</th>
                   <th>專案名稱</th>
                   <th style="width:100px;">競爭品牌</th>
-                  <th style="width:110px;">預估金額</th>
+                  <th style="width:120px;">預估金額 (萬元)</th>
                   <th style="width:100px;">預估成案日</th>
                   <th style="width:90px;">當前階段</th>
                   <th style="width:120px; text-align:center;">操作連動</th>
@@ -853,8 +853,9 @@
                 <div class="grid-row">
                   <div class="grid-cell-label">專案名稱:</div>
                   <div class="grid-cell-content">
-                    <input type="text" id="quoteProjectName" class="pyside-input" placeholder="例如: 2026年度三菱變頻器專案"
+                    <input type="text" id="quoteProjectName" class="pyside-input" list="quoteProjectNameSuggestions" placeholder="例如: 2026年度三菱變頻器專案"
                       style="flex:1;">
+                    <datalist id="quoteProjectNameSuggestions"></datalist>
                   </div>
                   <div class="grid-cell-label">專案屬性:</div>
                   <div class="grid-cell-content">
@@ -2250,9 +2251,10 @@
             </div>
             <div class="sp-top-actions">
               <button type="button" id="btnSpNewBlank" class="fluent-btn">清空新建</button>
-              <button type="button" id="btnSpSaveRecord" class="fluent-btn">儲存申請紀錄</button>
+              <button type="button" id="btnSpSaveRecord" class="fluent-btn">儲存草稿</button>
+              <button type="button" id="btnSpSubmitApproval" class="fluent-btn primary">送出專案申請</button>
               <button type="button" id="btnSpPreviewPrint" class="fluent-btn">預覽與列印</button>
-              <button type="button" id="btnSpExportExcel" class="fluent-btn primary">
+              <button type="button" id="btnSpExportExcel" class="fluent-btn">
                 <svg class="icon-svg" style="width:15px; height:15px;" viewBox="0 0 24 24">
                   <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z" />
                 </svg>
@@ -2278,10 +2280,18 @@
           </div>
 
           <input type="hidden" id="spHiddenEditingId" value="" />
+          <input type="hidden" id="spHiddenDealId" value="" />
+          <input type="hidden" id="spHiddenReviewStatus" value="草稿" />
+          <div id="spFormStatusNoticeBanner" class="hidden" style="margin-bottom:12px; padding:10px 14px; border-radius:6px; border:1px solid var(--border-card); background:var(--bg-hover); font-size:0.86rem;"></div>
 
           <!-- 區塊 1：表頭基本資訊與民國日期 -->
           <div class="sp-section-divider">一、申請單基本資訊</div>
           <div class="form-grid">
+            <div class="form-group" style="grid-column: span 2;">
+              <label class="form-label" for="spInputProjectName">專案 / 案件名稱</label>
+              <input id="spInputProjectName" type="text" class="form-control" list="spProjectNameSuggestions" placeholder="輸入或選取案件名稱" />
+              <datalist id="spProjectNameSuggestions"></datalist>
+            </div>
             <div class="form-group">
               <label class="form-label" for="spInputDocNo">專案單編號</label>
               <input id="spInputDocNo" type="text" class="form-control" placeholder="可留空待核發或輸入編號" />
@@ -2419,6 +2429,64 @@
           </div>
         </div>
 
+        <!-- 主管專屬：專案申請彙整與審核管理看板 (一般業務維持完全隱藏) -->
+        <div id="cardManagerSpecialAppsReview" class="fluent-card hidden">
+          <div class="card-header" style="flex-wrap:wrap; gap:10px;">
+            <div class="card-title-group">
+              <svg class="icon-svg" style="color:var(--color-accent);" viewBox="0 0 24 24">
+                <path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm-2 16l-4-4 1.41-1.41L10 14.17l6.59-6.59L18 9l-8 8z" />
+              </svg>
+              <div>
+                <h3 class="card-title">主管專案申請彙整與審核管理</h3>
+                <p class="card-desc">彙整轄區業務專案單申請狀態，執行核准、退回與匯出追蹤報表</p>
+              </div>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button type="button" id="btnMgrSpRefresh" class="fluent-btn">重新同步雲端</button>
+              <button type="button" id="btnMgrSpExportCsv" class="fluent-btn primary">匯出彙整報表</button>
+            </div>
+          </div>
+
+          <div id="mgrSpKpiStrip" class="mgr-sp-kpi-grid"></div>
+
+          <div class="mgr-sp-filter-bar">
+            <select id="selMgrSpFilterStatus" class="form-control" aria-label="篩選申請狀態">
+              <option value="ALL">全部狀態</option>
+              <option value="審核中">審核中</option>
+              <option value="已通過">已通過</option>
+              <option value="已退回">已退回</option>
+              <option value="草稿">草稿</option>
+              <option value="已取消">已取消</option>
+            </select>
+            <select id="selMgrSpFilterSales" class="form-control" aria-label="篩選業務人員">
+              <option value="ALL">全部業務人員</option>
+            </select>
+            <input id="inputMgrSpSearch" type="text" class="form-control" placeholder="搜尋案件、客戶、業主或單號" />
+          </div>
+
+          <div class="fluent-table-wrapper">
+            <table class="fluent-table">
+              <thead>
+                <tr>
+                  <th style="width:100px;">申請日期</th>
+                  <th style="width:85px;">業務員</th>
+                  <th style="width:65px;">區域</th>
+                  <th>案件名稱</th>
+                  <th>客戶 / 使用業主</th>
+                  <th style="width:125px;">品項 / 希望金額</th>
+                  <th style="width:165px;">目前狀態</th>
+                  <th style="width:145px; text-align:center;">操作</th>
+                </tr>
+              </thead>
+              <tbody id="mgrSpTableBody">
+                <tr>
+                  <td colspan="8" style="text-align:center; color:var(--text-tertiary); padding:18px;">目前尚無專案申請紀錄</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
         <!-- 歷史專案申請單清單 -->
         <div class="fluent-card">
           <div class="card-header">
@@ -2434,18 +2502,19 @@
             <table class="fluent-table">
               <thead>
                 <tr>
-                  <th style="width:105px;">申請日期</th>
-                  <th style="width:120px;">專案單號</th>
+                  <th style="width:100px;">申請日期</th>
+                  <th style="width:110px;">專案單號</th>
+                  <th>案件名稱</th>
                   <th>經銷商 / 直接客戶</th>
                   <th>使用業主</th>
-                  <th style="width:80px;">品項數</th>
-                  <th style="width:115px;">希望總金額</th>
+                  <th style="width:125px;">品項 / 希望金額</th>
+                  <th style="width:160px;">申請狀態</th>
                   <th style="width:190px; text-align:center;">操作</th>
                 </tr>
               </thead>
               <tbody id="spHistoryTableBody">
                 <tr>
-                  <td colspan="7" style="text-align:center; color:var(--text-tertiary); padding:18px;">尚無已儲存的專案申請單紀錄
+                  <td colspan="8" style="text-align:center; color:var(--text-tertiary); padding:18px;">尚無已儲存的專案申請單紀錄
                   </td>
                 </tr>
               </tbody>
@@ -2769,7 +2838,7 @@
 
           <div class="settings-version-tag">
             <span id="settingsFooterVersionText" class="version-text"
-              data-version-template="系統版本：{v}">系統版本：v1.1.11</span>
+              data-version-template="系統版本：{v}">系統版本：v1.1.12</span>
             <button id="btnClearCacheSettings" class="btn-clear-cache" type="button" title="清除快取並載入最新版">
               <svg class="icon-svg-xs" viewBox="0 0 24 24">
                 <path
@@ -3473,6 +3542,47 @@
             </div>
           </div>
           <div id="spA4PrintContainer" class="sp-a4-preview-body"></div>
+        </div>
+      </div>
+
+      <!-- 主管審核士林FA專案申請單對話框 -->
+      <div id="modalReviewSpecialApp" class="modal-overlay hidden">
+        <div class="fluent-dialog mgr-sp-review-dialog">
+          <div class="dialog-header" style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border-light); padding-bottom:10px; gap:10px;">
+            <h3 style="margin:0; font-size:1.05rem; font-weight:700; color:var(--text-primary);">專案申請單審核作業</h3>
+            <button type="button" id="btnCloseReviewSpModal" class="fluent-btn secondary" style="min-height:30px; padding:4px 10px;">關閉</button>
+          </div>
+          <div id="mgrReviewSpMetaBox" class="mgr-sp-review-meta"></div>
+          <div class="fluent-table-wrapper" style="max-height:260px; overflow:auto; margin:10px 0;">
+            <table class="fluent-table">
+              <thead>
+                <tr>
+                  <th style="width:48px;">項次</th>
+                  <th>品名規格</th>
+                  <th style="width:70px; text-align:right;">數量</th>
+                  <th style="width:95px; text-align:right;">士林單價</th>
+                  <th style="width:95px; text-align:right;">希望單價</th>
+                  <th style="width:120px;">決裁價格</th>
+                </tr>
+              </thead>
+              <tbody id="mgrReviewSpItemsBody"></tbody>
+            </table>
+          </div>
+          <div class="form-grid" style="margin-top:8px;">
+            <div class="form-group">
+              <label class="form-label" for="mgrReviewSpDocNo">核發專案單編號</label>
+              <input id="mgrReviewSpDocNo" type="text" class="form-control" placeholder="例如：SP-202612-001" />
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="mgrReviewSpComment">審核意見 / 結論備註</label>
+              <input id="mgrReviewSpComment" type="text" class="form-control" placeholder="核准條件或退回修改說明" />
+            </div>
+          </div>
+          <div class="dialog-footer" style="display:flex; justify-content:flex-end; gap:8px; margin-top:14px; border-top:1px solid var(--border-light); padding-top:12px;">
+            <button type="button" id="btnCancelReviewSp" class="fluent-btn secondary">取消</button>
+            <button type="button" id="btnRejectReviewSp" class="fluent-btn danger">退回修改</button>
+            <button type="button" id="btnApproveReviewSp" class="fluent-btn primary">核准通過</button>
+          </div>
         </div>
       </div>
 
@@ -4488,7 +4598,7 @@
 
       <div class="login-card-footer">
         <span class="login-security-badge">企業授權存取保護</span>
-        <span data-version-template="系統版本：{v}">系統版本：v1.1.11</span>
+        <span data-version-template="系統版本：{v}">系統版本：v1.1.12</span>
       </div>
     </div>
   </div>
@@ -4678,13 +4788,13 @@
   <div id="authToastBanner" class="auth-toast-banner hidden"></div>
 
   <!-- 引用前端主腳本 (相對路徑) -->
-  <script src="js/app.js?v=20261203_v1_1_11"></script>
+  <script src="js/app.js?v=20261203_v1_1_12"></script>
 
   <!-- 註冊 Service Worker 實現 PWA 手機安裝為 App 與離線快取 -->
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', function () {
-        navigator.serviceWorker.register('./sw.js?v=20261203_v1_1_11')
+        navigator.serviceWorker.register('./sw.js?v=20261203_v1_1_12')
           .then(function (reg) {
             reg.update();
             console.log('[PWA] Service Worker 註冊成功，範疇：', reg.scope);

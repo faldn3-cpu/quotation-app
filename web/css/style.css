@@ -12062,3 +12062,150 @@ html[data-theme="dark"] .kpi-hero-card:hover {
 .traffic-light-badge {
   border-radius: 9999px;
 }
+
+/* ==========================================================================
+   v1.1.12 專案申請狀態徽章與主管彙整看板 (Fluent 2 Precision / 雙模高對比)
+   ========================================================================== */
+.sp-status-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 9px;
+  border-radius: 9999px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  line-height: 1.4;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+
+.sp-status-draft {
+  background: var(--bg-surface-secondary);
+  color: var(--text-secondary);
+  border-color: var(--border-light);
+}
+
+.sp-status-pending {
+  background: #FEF3C7;
+  color: #92400E;
+  border-color: #FCD34D;
+}
+
+.sp-status-approved {
+  background: #DCFCE7;
+  color: #166534;
+  border-color: #86EFAC;
+}
+
+.sp-status-rejected {
+  background: #FEE2E2;
+  color: #991B1B;
+  border-color: #FCA5A5;
+}
+
+.sp-status-cancelled {
+  background: var(--bg-subtle);
+  color: var(--text-tertiary);
+  border-color: var(--border-light);
+}
+
+html[data-theme="dark"] .sp-status-pending {
+  background: rgba(245, 158, 11, 0.2);
+  color: #FCD34D;
+  border-color: rgba(251, 191, 36, 0.4);
+}
+
+html[data-theme="dark"] .sp-status-approved {
+  background: rgba(34, 197, 94, 0.2);
+  color: #4ADE80;
+  border-color: rgba(74, 222, 128, 0.4);
+}
+
+html[data-theme="dark"] .sp-status-rejected {
+  background: rgba(239, 68, 68, 0.2);
+  color: #FCA5A5;
+  border-color: rgba(248, 113, 113, 0.4);
+}
+
+.mgr-sp-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.mgr-sp-kpi-card {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mgr-sp-kpi-label {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.mgr-sp-kpi-val {
+  font-size: 1.18rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.mgr-sp-filter-bar {
+  display: grid;
+  grid-template-columns: 160px 180px minmax(200px, 1fr);
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.mgr-sp-review-dialog {
+  width: min(920px, 95vw);
+  max-width: 920px;
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
+.mgr-sp-review-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+  padding: 10px 12px;
+  margin-top: 10px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
+  font-size: 0.85rem;
+  color: var(--text-primary);
+}
+
+.mgr-sp-review-meta-full {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 900px) {
+  .mgr-sp-kpi-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .mgr-sp-filter-bar {
+    grid-template-columns: 1fr 1fr;
+  }
+  .mgr-sp-filter-bar input {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 600px) {
+  .mgr-sp-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .mgr-sp-filter-bar,
+  .mgr-sp-review-meta {
+    grid-template-columns: 1fr;
+  }
+}
