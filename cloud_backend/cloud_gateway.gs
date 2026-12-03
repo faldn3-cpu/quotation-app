@@ -1,0 +1,2361 @@
+/**
+ * 士林電機 FA 業務系統 - Google 雲端硬碟資料庫守門員 (cloud_gateway.gs)
+ *
+ * 【核心架構與資安職責】
+ * 1. 介面與資料徹底切開：GitHub 僅負責呈現網頁畫面，所有真實商業資料集中存放於管理員的 Google 雲端硬碟。
+ * 2. 官方通行證反查：每次請求強制透過 Google 官方伺服器核驗登入通行證 (Access Token)，杜絕網址偽造信箱越權存取。
+ * 3. 15 人資料嚴格隔離：依白名單試算表對應業務姓名與角色；一般業務僅能讀寫本人名下獨立資料檔，主管與管理員始可總覽團隊。
+ * 4. 排隊防撞車保護：所有寫入動作強制透過 LockService 排隊鎖定，並採用單號合併保留機制，防止多人同時存檔互相覆蓋。
+ * 5. 零寫死機密規範：本檔案不含任何密碼、金鑰、私人信箱或私密試算表編號；設定值一律存放於 Apps Script「指令碼屬性」。
+ *
+ * 【管理員首次部署步驟】
+ * 1. 於 Google 雲端硬碟建立新的 Google Apps Script 專案，貼上本檔案全部內容並儲存。
+ * 2. 點擊左側齒輪「專案設定」->「指令碼屬性」，新增屬性：
+ *    - ADMIN_EMAILS：管理員 Google 信箱（多位請用半形逗號分隔）
+ *    - WHITELIST_SHEET_ID：（選填）既有業務白名單試算表 ID；若留空，系統會自動在雲端硬碟尋找或建立「報價系統業務白名單」
+ *    - CLOUD_ROOT_FOLDER_NAME：（選填）預設為「士林FA業務系統_雲端資料庫」
+ * 3. 先在上方函式選單選擇「authorizeCloudPermissions」執行一次，完成 Google 雲端硬碟與外部驗證連線授權。
+ * 4. 點擊右上角「部署」->「新增部署作業」-> 類型選「網頁應用程式」：
+ *    - 執行身分：「我」
+ *    - 誰可以存取：「所有人」（實際讀寫權限由本程式內部強制核驗 Google 登入通行證與白名單嚴格把關）
+ * 5. 複製部署產生的網頁應用程式網址，貼入系統網頁「設定 -> 資料連線模式與雲端同步設定」即可啟用。
+ */
+
+var DEFAULT_CLOUD_ROOT_FOLDER = "士林FA業務系統_雲端資料庫";
+var SUBFOLDER_SHARED_NAME = "00_系統共用主檔";
+var SUBFOLDER_SALES_NAME = "01_業務個人隔離庫";
+var WHITELIST_DEFAULT_FILENAME = "報價系統業務白名單";
+var REGIONAL_SHEET_NAMES = ["北區", "中區", "南區"];
+var REGIONAL_SHEET_HEADERS = ["授權 Email", "業務姓名", "角色權限", "通路", "狀態", "異動日期"];
+var EXPECTED_OAUTH_CLIENT_ID = "668571991428-ffjs6ud0apusi7akb0lmptae24qqtbto.apps.googleusercontent.com";
+
+/**
+ * 供管理員首次部署前手動執行一次，觸發 Google 官方權限授權視窗
+ */
+function authorizeCloudPermissions() {
+  DriveApp.getRootFolder();
+  SpreadsheetApp.getActiveSpreadsheet();
+  UrlFetchApp.fetch("https://www.googleapis.com/oauth2/v3/userinfo", { muteHttpExceptions: true });
+  Logger.log("[授權完成] 已取得雲端硬碟、試算表與官方身分驗證連線權限，請進行網頁應用程式部署。");
+}
+
+/**
+ * 處理 GET 請求（相容原有 check_whitelist 檢查與狀態探測）
+ */
+function doGet(e) {
+  try {
+    e = e || { parameter: {} };
+    var params = e.parameter || {};
+    var action = String(params.action || "").trim();
+
+    if (action === "check_whitelist") {
+      var accessToken = String(params.oauth_token || params.access_token || "").trim();
+      if (!accessToken) {
+        return createJsonOutput({
+          status: "rejected",
+          allowed: false,
+          code: 401,
+          msg: "[存取遭拒] 缺少 Google 官方登入通行證，請先完成 Google 帳號登入。"
+        });
+      }
+      var auth = verifyUserIdentity(accessToken);
+      if (!auth.allowed) {
+        return createJsonOutput({ status: "rejected", allowed: false, msg: auth.msg });
+      }
+      return createJsonOutput({
+        status: "ok",
+        allowed: true,
+        name: auth.salesName,
+        role: auth.role,
+        is_admin: auth.role === "admin",
+        is_manager: auth.role === "admin" || auth.role === "manager",
+        msg: "身分與白名單驗證通過"
+      });
+    }
+
+    return createJsonOutput({
+      status: "ok",
+      service: "Shihlin FA Cloud Gateway",
+      mode: "active",
+      msg: "雲端資料庫守門員運作正常，資料讀寫請透過加密 POST 通行證呼叫。"
+    });
+  } catch (err) {
+    return createJsonOutput({
+      status: "error",
+      code: 500,
+      msg: "雲端守門員查詢異常：" + String(err && err.message ? err.message : err)
+    });
+  }
+}
+
+/**
+ * 處理 POST 請求（採用 text/plain JSON 封包避免跨網域預檢阻擋，強制核驗 Google Access Token）
+ */
+function doPost(e) {
+  try {
+    var rawBody = (e && e.postData && e.postData.contents) ? e.postData.contents : "{}";
+    var req = JSON.parse(rawBody);
+    var action = String(req.action || "").trim();
+    var accessToken = String(req.access_token || "").trim();
+
+    if (!accessToken) {
+      return createJsonOutput({
+        status: "error",
+        code: 401,
+        msg: "[存取遭拒] 缺少 Google 官方登入通行證，請重新登入系統。"
+      });
+    }
+
+    var auth = verifyUserIdentity(accessToken);
+    if (!auth.allowed) {
+      return createJsonOutput({
+        status: "error",
+        code: 403,
+        msg: auth.msg || "[存取受限] 您的 Google 帳號未獲授權或登入已逾時，請重新登入。"
+      });
+    }
+
+    if (action === "ping_status") {
+      if (req.fast_auth === true || req.fast_auth === "true") {
+        var propsFast = PropertiesService.getScriptProperties();
+        var fastRole = String(auth.role || "sales").trim().toLowerCase();
+        var fastIsAdmin = fastRole === "admin";
+        var fastIsManager = fastIsAdmin || fastRole === "manager";
+        var fastRootName = String(propsFast.getProperty("CLOUD_ROOT_FOLDER_NAME") || DEFAULT_CLOUD_ROOT_FOLDER).trim() || DEFAULT_CLOUD_ROOT_FOLDER;
+        return createJsonOutput({
+          status: "ok",
+          fast_auth: true,
+          has_cloud_gateway: true,
+          user: {
+            email: auth.email,
+            sales_name: auth.salesName,
+            role: fastIsAdmin ? "admin" : (fastIsManager ? "manager" : "sales"),
+            is_admin: fastIsAdmin,
+            is_manager: fastIsManager,
+            region: auth.region || "北區"
+          },
+          cloud: {
+            root_folder_name: fastRootName
+          },
+          msg: "身分與白名單快速驗證通過"
+        });
+      }
+
+      var folders = ensureCloudFolderStructure();
+      var propsPing = PropertiesService.getScriptProperties();
+      var existingPingSettings = readJsonFileInFolder(folders.sharedFolder, "system_settings.json", {});
+      var liveRosterPing = readFullRosterFromRegionalSheets(propsPing);
+      var pingSettings = buildSharedSettingsFromRoster(existingPingSettings, liveRosterPing);
+      var pingScope = getUserAuthorizedScope(auth, pingSettings);
+      return createJsonOutput({
+        status: "ok",
+        user: {
+          email: auth.email,
+          sales_name: auth.salesName,
+          role: pingScope.isAdmin ? "admin" : (pingScope.isManager ? "manager" : "sales"),
+          is_admin: pingScope.isAdmin,
+          is_manager: pingScope.isManager,
+          region: pingScope.region
+        },
+        cloud: {
+          root_folder_name: folders.rootName,
+          has_shared_products: folders.hasProductsFile,
+          whitelist_sheet_name: liveRosterPing.sheetName,
+          whitelist_sheet_id_tail: liveRosterPing.sheetIdTail,
+          server_time: Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy-MM-dd HH:mm:ss")
+        },
+        msg: "雲端硬碟資料庫連線與身分驗證成功"
+      });
+    }
+
+    if (action === "pull_user_workspace") {
+      return handlePullWorkspace(auth, req);
+    }
+
+    if (action === "sync_sales_data") {
+      return handleSyncSalesData(auth, req);
+    }
+
+    if (action === "admin_seed_shared_data") {
+      return handleAdminSeedSharedData(auth, req);
+    }
+
+    if (action === "admin_upload_products_master") {
+      return handleAdminUploadProductsMaster(auth, req);
+    }
+
+    if (action === "admin_upload_forecast_base") {
+      return handleAdminUploadForecastBase(auth, req);
+    }
+
+    if (action === "save_salespersons_roster") {
+      return handleSaveSalespersonsRoster(auth, req);
+    }
+
+    if (action === "handover_sales_data") {
+      return handleHandoverSalesData(auth, req);
+    }
+
+    if (action === "save_scoreboard_grids") {
+      return handleSaveScoreboardGrids(auth, req);
+    }
+
+    if (action === "review_driver_request") {
+      return handleReviewDriverRequest(auth, req);
+    }
+
+    return createJsonOutput({
+      status: "error",
+      code: 400,
+      msg: "不支援的雲端操作指令：" + action
+    });
+  } catch (err) {
+    return createJsonOutput({
+      status: "error",
+      code: 500,
+      msg: "雲端守門員處理異常：" + String(err && err.message ? err.message : err)
+    });
+  }
+}
+
+/**
+ * 向 Google 官方伺服器反查 Access Token 真實持有人信箱與核發對象，並核對白名單角色
+ */
+function verifyUserIdentity(accessToken) {
+  var cache = CacheService.getScriptCache();
+  var whitelistRev = cache.get("whitelist_rev") || "0";
+  var tokenHash = Utilities.base64EncodeWebSafe(
+    Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, accessToken)
+  ).slice(0, 32);
+  var cacheKey = "auth_v3_" + whitelistRev + "_" + tokenHash;
+  var cachedStr = cache.get(cacheKey);
+  if (cachedStr) {
+    try {
+      return JSON.parse(cachedStr);
+    } catch (e) {}
+  }
+
+  var resp = UrlFetchApp.fetch(
+    "https://oauth2.googleapis.com/tokeninfo?access_token=" + encodeURIComponent(accessToken),
+    {
+      method: "get",
+      muteHttpExceptions: true
+    }
+  );
+
+  if (resp.getResponseCode() !== 200) {
+    return {
+      allowed: false,
+      msg: "[登入逾時] Google 通行證已過期或無效，請點擊右上角重新登入 Google 帳號。"
+    };
+  }
+
+  var tokenInfo = JSON.parse(resp.getContentText("UTF-8") || "{}");
+  var props = PropertiesService.getScriptProperties();
+  var expectedCid = String(props.getProperty("OAUTH_CLIENT_ID") || EXPECTED_OAUTH_CLIENT_ID || "").trim();
+  if (expectedCid) {
+    var tokenAud = String(tokenInfo.aud || "").trim();
+    var tokenAzp = String(tokenInfo.azp || "").trim();
+    if (tokenAud !== expectedCid && tokenAzp !== expectedCid) {
+      return {
+        allowed: false,
+        msg: "[驗證失敗] 登入通行證來源與本系統不相符，請透過正式系統頁面重新登入。"
+      };
+    }
+  }
+
+  var verifiedEmail = String(tokenInfo.email || "").trim().toLowerCase();
+  var isEmailVerified = tokenInfo.email_verified !== false && String(tokenInfo.email_verified || "").toLowerCase() !== "false";
+  if (!verifiedEmail || !isEmailVerified) {
+    return {
+      allowed: false,
+      msg: "[驗證失敗] 無法確認您的 Google 信箱有效性。"
+    };
+  }
+
+  var wlResult = lookupWhitelistByEmail(verifiedEmail);
+  if (wlResult.allowed) {
+    // 快取驗證結果 5 分鐘（300 秒），大幅提升 15 人同時操作時的反應速度
+    cache.put(cacheKey, JSON.stringify(wlResult), 300);
+  }
+  return wlResult;
+}
+
+/**
+ * 查詢北區／中區／南區三張白名單試算表與指令碼屬性，回傳業務姓名、區域與角色 (admin / manager / sales)
+ */
+function lookupWhitelistByEmail(email) {
+  if (!email) {
+    return { allowed: false, msg: "未提供電子郵件帳號" };
+  }
+  var cleanEmail = String(email).trim().toLowerCase();
+  var props = PropertiesService.getScriptProperties();
+  var adminEmailsRaw = String(props.getProperty("ADMIN_EMAILS") || "").toLowerCase();
+  var adminEmailList = adminEmailsRaw
+    .split(",")
+    .map(function(s) { return s.trim(); })
+    .filter(function(s) { return s.length > 0; });
+
+  var roster = readFullRosterFromRegionalSheets(props, { useCache: true });
+  var rec = roster.byEmail[cleanEmail] || null;
+
+  if (adminEmailList.indexOf(cleanEmail) !== -1) {
+    return {
+      allowed: true,
+      email: cleanEmail,
+      salesName: (rec && rec.salesName) ? rec.salesName : "系統管理員",
+      role: "admin",
+      region: (rec && rec.region) ? rec.region : "北區"
+    };
+  }
+
+  if (!rec) {
+    return {
+      allowed: false,
+      msg: "[存取受限] 您的帳號（" + cleanEmail + "）尚未加入 Google 白名單試算表（北區／中區／南區），請聯絡系統管理員或區域主管開通。"
+    };
+  }
+
+  if (rec.disabled) {
+    return {
+      allowed: false,
+      msg: "[帳號已停用] 您的系統存取權限已停用，若需恢復請聯絡所屬區域主管或系統管理員。"
+    };
+  }
+
+  if (!rec.salesName) {
+    return {
+      allowed: false,
+      msg: "[設定未完成] 您的信箱已在白名單中，但尚未填寫第 2 欄業務姓名，請聯絡管理員補齊。"
+    };
+  }
+
+  return {
+    allowed: true,
+    email: cleanEmail,
+    salesName: rec.salesName,
+    role: rec.role,
+    region: rec.region
+  };
+}
+
+/**
+ * 取得或自動建立「報價系統業務白名單」試算表
+ */
+function getOrCreateWhitelistSpreadsheet(props) {
+  var sheetId = String(props.getProperty("WHITELIST_SHEET_ID") || "").trim();
+  if (sheetId) {
+    return SpreadsheetApp.openById(sheetId);
+  }
+  var files = DriveApp.getFilesByName(WHITELIST_DEFAULT_FILENAME);
+  if (files.hasNext()) {
+    var f = files.next();
+    props.setProperty("WHITELIST_SHEET_ID", f.getId());
+    return SpreadsheetApp.openById(f.getId());
+  }
+  var created = SpreadsheetApp.create(WHITELIST_DEFAULT_FILENAME);
+  var firstSheet = created.getSheets()[0];
+  firstSheet.setName("北區");
+  firstSheet.appendRow(REGIONAL_SHEET_HEADERS);
+  firstSheet.setFrozenRows(1);
+  for (var ri = 1; ri < REGIONAL_SHEET_NAMES.length; ri++) {
+    var rs = created.insertSheet(REGIONAL_SHEET_NAMES[ri]);
+    rs.appendRow(REGIONAL_SHEET_HEADERS);
+    rs.setFrozenRows(1);
+  }
+  props.setProperty("WHITELIST_SHEET_ID", created.getId());
+  return created;
+}
+
+/**
+ * 確保白名單試算表具備「北區」、「中區」、「南區」三個區域分頁與標準 6 欄標題
+ * 若舊試算表原本只有第 1 張分頁（如「業務白名單」），會將其安全正名為「北區」並保留既有 A~C 欄資料。
+ */
+function ensureRegionalWhitelistSheets(props) {
+  var ss = getOrCreateWhitelistSpreadsheet(props);
+  var sheetsMap = {};
+  var northSheet = ss.getSheetByName("北區");
+  if (!northSheet) {
+    northSheet = ss.getSheets()[0];
+    northSheet.setName("北區");
+  }
+  sheetsMap["北區"] = northSheet;
+
+  for (var i = 0; i < REGIONAL_SHEET_NAMES.length; i++) {
+    var regName = REGIONAL_SHEET_NAMES[i];
+    var sh = ss.getSheetByName(regName);
+    if (!sh) {
+      sh = ss.insertSheet(regName);
+      sh.appendRow(REGIONAL_SHEET_HEADERS);
+      sh.setFrozenRows(1);
+    } else {
+      var lastCol = Math.max(sh.getLastColumn(), 6);
+      var headerVals = sh.getLastRow() >= 1 ? sh.getRange(1, 1, 1, lastCol).getValues()[0] : [];
+      if (!headerVals[0] && !headerVals[1]) {
+        sh.getRange(1, 1, 1, 6).setValues([REGIONAL_SHEET_HEADERS]);
+      } else {
+        var needsHeaderPatch = false;
+        var patched = [];
+        for (var c = 0; c < 6; c++) {
+          var existingH = String(headerVals[c] || "").trim();
+          if (!existingH) {
+            patched.push(REGIONAL_SHEET_HEADERS[c]);
+            needsHeaderPatch = true;
+          } else {
+            patched.push(existingH);
+          }
+        }
+        if (needsHeaderPatch) {
+          sh.getRange(1, 1, 1, 6).setValues([patched]);
+        }
+      }
+      if (sh.getFrozenRows() < 1) {
+        sh.setFrozenRows(1);
+      }
+    }
+    sheetsMap[regName] = sh;
+  }
+
+  return {
+    ss: ss,
+    sheets: sheetsMap
+  };
+}
+
+/**
+ * 即時從 Google 試算表「北區 / 中區 / 南區」三個分頁讀取真實人員名冊、停用名單與管理員保護列
+ * 當傳入 { useCache: true } 時，會先讀取綁定 whitelist_rev 的 5 分鐘快取，並在快取未命中時走唯讀捷徑以加快登入驗證。
+ */
+function readFullRosterFromRegionalSheets(props, options) {
+  options = options || {};
+  var useCache = options.useCache === true;
+  var scriptCache = null;
+  var whitelistRev = "0";
+
+  if (useCache) {
+    try {
+      scriptCache = CacheService.getScriptCache();
+      whitelistRev = scriptCache.get("whitelist_rev") || "0";
+      var cachedRosterStr = scriptCache.get("roster_v1_" + whitelistRev);
+      if (cachedRosterStr) {
+        var parsedRoster = JSON.parse(cachedRosterStr);
+        if (parsedRoster && parsedRoster.byEmail) {
+          return parsedRoster;
+        }
+      }
+    } catch (cacheReadErr) {}
+  }
+
+  var adminEmailsRaw = String(props.getProperty("ADMIN_EMAILS") || "").toLowerCase();
+  var adminEmailSet = {};
+  adminEmailsRaw.split(",").forEach(function(s) {
+    var clean = s.trim();
+    if (clean) adminEmailSet[clean] = true;
+  });
+
+  var regPack = null;
+  if (useCache) {
+    // 唯讀捷徑：若三張區域工作表均已存在，略過表頭檢查與凍結列操作，大幅縮短 Sheets API 等待時間
+    try {
+      var fastSs = getOrCreateWhitelistSpreadsheet(props);
+      var fastSheets = {};
+      var allRegionsExist = true;
+      for (var fi = 0; fi < REGIONAL_SHEET_NAMES.length; fi++) {
+        var fReg = REGIONAL_SHEET_NAMES[fi];
+        var fSh = fastSs.getSheetByName(fReg);
+        if (!fSh) {
+          allRegionsExist = false;
+          break;
+        }
+        fastSheets[fReg] = fSh;
+      }
+      if (allRegionsExist) {
+        regPack = { ss: fastSs, sheets: fastSheets };
+      }
+    } catch (fastErr) {}
+  }
+  if (!regPack) {
+    regPack = ensureRegionalWhitelistSheets(props);
+  }
+  var active = [];
+  var deactivated = [];
+  var managerSales = [];
+  var byEmail = {};
+  var seenNames = {};
+  var protectedAdminRowsByRegion = { "北區": [], "中區": [], "南區": [] };
+
+  for (var ri = 0; ri < REGIONAL_SHEET_NAMES.length; ri++) {
+    var regName = REGIONAL_SHEET_NAMES[ri];
+    var sheet = regPack.sheets[regName];
+    var data = sheet.getDataRange().getValues();
+    for (var r = 1; r < data.length; r++) {
+      var email = String(data[r][0] || "").trim().toLowerCase();
+      var name = String(data[r][1] || "").trim();
+      var roleRaw = String(data[r][2] || "").trim();
+      var roleUpper = roleRaw.toUpperCase();
+      var groupRaw = String(data[r][3] || "").trim();
+      var group = (groupRaw === "直賣" || groupRaw === "經銷") ? groupRaw : "";
+      var statusRaw = String(data[r][4] || "").trim();
+      var statusUpper = statusRaw.toUpperCase();
+      var dateRaw = data[r][5];
+      var dateStr = "";
+      if (dateRaw instanceof Date) {
+        dateStr = Utilities.formatDate(dateRaw, "Asia/Taipei", "yyyy-MM-dd");
+      } else {
+        dateStr = String(dateRaw || "").trim();
+      }
+
+      if (!email && !name) continue;
+
+      var isAdminRow = !!(
+        adminEmailSet[email] ||
+        roleUpper.indexOf("ADMIN") !== -1 ||
+        roleUpper.indexOf("管理員") !== -1 ||
+        name === "管理員"
+      );
+      var isDisabled = !isAdminRow && (
+        roleUpper.indexOf("DISABLED") !== -1 ||
+        roleUpper.indexOf("停用") !== -1 ||
+        statusRaw === "停用" ||
+        statusUpper === "DISABLED"
+      );
+      var isManager = !isDisabled && !isAdminRow && (
+        roleUpper.indexOf("MANAGER") !== -1 ||
+        roleUpper.indexOf("主管") !== -1
+      );
+
+      var effectiveRole = isAdminRow ? "admin" : (isManager ? "manager" : "sales");
+      if (email) {
+        byEmail[email] = {
+          email: email,
+          salesName: name,
+          role: effectiveRole,
+          region: regName,
+          disabled: isDisabled,
+          isAdminRow: isAdminRow
+        };
+      }
+
+      if (isAdminRow) {
+        protectedAdminRowsByRegion[regName].push([
+          email,
+          name || "系統管理員",
+          roleRaw || "管理員",
+          group,
+          statusRaw || "在職",
+          dateStr
+        ]);
+        continue;
+      }
+
+      var displayName = name || email;
+      if (seenNames[displayName]) continue;
+      seenNames[displayName] = true;
+
+      if (isDisabled) {
+        deactivated.push({
+          id: displayName,
+          name: displayName,
+          group: group,
+          region: regName,
+          email: email,
+          isManager: false,
+          deactivated_at: dateStr
+        });
+      } else {
+        active.push({
+          id: displayName,
+          name: displayName,
+          group: group,
+          region: regName,
+          email: email,
+          isManager: isManager
+        });
+        if (isManager && managerSales.indexOf(displayName) === -1) {
+          managerSales.push(displayName);
+        }
+      }
+    }
+  }
+
+  var rosterResult = {
+    active: active,
+    deactivated: deactivated,
+    manager_sales: managerSales,
+    protectedAdminRowsByRegion: protectedAdminRowsByRegion,
+    byEmail: byEmail,
+    sheetName: regPack.ss.getName(),
+    sheetIdTail: String(regPack.ss.getId() || "").slice(-4),
+    sheets: regPack.sheets
+  };
+
+  if (useCache && scriptCache) {
+    try {
+      var cacheableRoster = {
+        active: active,
+        deactivated: deactivated,
+        manager_sales: managerSales,
+        protectedAdminRowsByRegion: protectedAdminRowsByRegion,
+        byEmail: byEmail,
+        sheetName: rosterResult.sheetName,
+        sheetIdTail: rosterResult.sheetIdTail
+      };
+      scriptCache.put("roster_v1_" + whitelistRev, JSON.stringify(cacheableRoster), 300);
+    } catch (cacheWriteErr) {}
+  }
+
+  return rosterResult;
+}
+
+/**
+ * 將即時讀取的 Google 試算表三區名單組合為共用設定物件
+ */
+function buildSharedSettingsFromRoster(existingSettings, roster) {
+  var merged = {};
+  if (existingSettings && typeof existingSettings === "object") {
+    for (var k in existingSettings) {
+      if (Object.prototype.hasOwnProperty.call(existingSettings, k)) {
+        merged[k] = existingSettings[k];
+      }
+    }
+  }
+  merged.salespersons_order = roster.active;
+  merged.deactivated_salespersons = roster.deactivated;
+  merged.manager_sales = roster.manager_sales;
+  merged.roster_source = "google_sheets_3_regions";
+  merged.whitelist_sheet_name = roster.sheetName || WHITELIST_DEFAULT_FILENAME;
+  merged.whitelist_sheet_id_tail = roster.sheetIdTail || "";
+  return merged;
+}
+
+function tryGetValidFolderById_(folderId, expectedName) {
+  if (!folderId) return null;
+  try {
+    var folder = DriveApp.getFolderById(folderId);
+    if (folder && (!folder.isTrashed || !folder.isTrashed()) && folder.getName() === expectedName) {
+      return folder;
+    }
+  } catch (e) {}
+  return null;
+}
+
+/**
+ * 確保 Google 雲端硬碟內的正式資料庫資料夾結構存在（優先使用快取之資料夾 ID 加速開啟）
+ */
+function ensureCloudFolderStructure() {
+  var props = PropertiesService.getScriptProperties();
+  var rootName = String(props.getProperty("CLOUD_ROOT_FOLDER_NAME") || DEFAULT_CLOUD_ROOT_FOLDER).trim();
+  if (!rootName) rootName = DEFAULT_CLOUD_ROOT_FOLDER;
+
+  var rootFolder = null;
+  var sharedFolder = null;
+  var salesFolder = null;
+
+  var cachedRootName = String(props.getProperty("CLOUD_CACHED_ROOT_NAME") || "").trim();
+  if (cachedRootName === rootName) {
+    rootFolder = tryGetValidFolderById_(String(props.getProperty("CLOUD_ROOT_FOLDER_ID") || "").trim(), rootName);
+    if (rootFolder) {
+      sharedFolder = tryGetValidFolderById_(String(props.getProperty("CLOUD_SHARED_FOLDER_ID") || "").trim(), SUBFOLDER_SHARED_NAME);
+      salesFolder = tryGetValidFolderById_(String(props.getProperty("CLOUD_SALES_FOLDER_ID") || "").trim(), SUBFOLDER_SALES_NAME);
+    }
+  }
+
+  if (!rootFolder) {
+    rootFolder = getOrCreateFolder(DriveApp.getRootFolder(), rootName);
+  }
+  if (!sharedFolder) {
+    sharedFolder = getOrCreateFolder(rootFolder, SUBFOLDER_SHARED_NAME);
+  }
+  if (!salesFolder) {
+    salesFolder = getOrCreateFolder(rootFolder, SUBFOLDER_SALES_NAME);
+  }
+
+  try {
+    if (
+      cachedRootName !== rootName ||
+      props.getProperty("CLOUD_ROOT_FOLDER_ID") !== rootFolder.getId() ||
+      props.getProperty("CLOUD_SHARED_FOLDER_ID") !== sharedFolder.getId() ||
+      props.getProperty("CLOUD_SALES_FOLDER_ID") !== salesFolder.getId()
+    ) {
+      props.setProperties({
+        CLOUD_CACHED_ROOT_NAME: rootName,
+        CLOUD_ROOT_FOLDER_ID: rootFolder.getId(),
+        CLOUD_SHARED_FOLDER_ID: sharedFolder.getId(),
+        CLOUD_SALES_FOLDER_ID: salesFolder.getId()
+      });
+    }
+  } catch (propErr) {}
+
+  var hasProductsFile = sharedFolder.getFilesByName("products_master.json").hasNext();
+
+  return {
+    rootName: rootName,
+    rootFolder: rootFolder,
+    sharedFolder: sharedFolder,
+    salesFolder: salesFolder,
+    hasProductsFile: hasProductsFile
+  };
+}
+
+function getOrCreateFolder(parentFolder, folderName) {
+  var iter = parentFolder.getFoldersByName(folderName);
+  if (iter.hasNext()) {
+    return iter.next();
+  }
+  return parentFolder.createFolder(folderName);
+}
+
+/**
+ * 清洗業務姓名以作為安全的雲端檔案名稱，防止路徑穿越字元
+ */
+function sanitizeSalesFileName(salesName) {
+  var clean = String(salesName || "").replace(/[\\/:*?"<>|.\s]/g, "").trim();
+  if (!clean) clean = "未命名業務";
+  return "sales_data_" + clean + ".json";
+}
+
+/**
+ * 建立空白的業務個人標準資料庫結構（100% 對齊 data_access.py 正規化欄位）
+ */
+function createEmptySalesBucket(salesName) {
+  return {
+    schema_version: 1,
+    owner_sales: salesName,
+    updated_at: new Date().toISOString(),
+    customers: [],
+    deactivated_customers: [],
+    quotations: [],
+    drafts: [],
+    special_products: [],
+    daily_reports: [],
+    opportunities: [],
+    deals: [],
+    special_price_apps: [],
+    sales_forecasts: [],
+    driver_metrics: [],
+    driver_requests: [],
+    quotation_prefs: {}
+  };
+}
+
+function readJsonFileInFolder(folder, fileName, fallbackObj) {
+  var files = folder.getFilesByName(fileName);
+  if (!files.hasNext()) {
+    return fallbackObj;
+  }
+  try {
+    var content = files.next().getBlob().getDataAsString("UTF-8");
+    if (!content) return fallbackObj;
+    return JSON.parse(content);
+  } catch (err) {
+    return fallbackObj;
+  }
+}
+
+function writeJsonFileInFolder(folder, fileName, dataObj) {
+  var jsonStr = JSON.stringify(dataObj);
+  var files = folder.getFilesByName(fileName);
+  if (files.hasNext()) {
+    var existingFile = files.next();
+    existingFile.setContent(jsonStr);
+    return existingFile.getId();
+  }
+  var newFile = folder.createFile(fileName, jsonStr, MimeType.PLAIN_TEXT);
+  return newFile.getId();
+}
+
+/**
+ * 標準化營運區域名稱（僅允許 北區 / 中區 / 南區，未指定一律預設北區）
+ */
+function normalizeCloudRegion(raw) {
+  var r = String(raw || "").trim();
+  if (r === "中區" || r.indexOf("中") === 0) return "中區";
+  if (r === "南區" || r.indexOf("南") === 0) return "南區";
+  return "北區";
+}
+
+function normalizeRosterEntry(item, fallbackRegion) {
+  var obj = item && typeof item === "object" ? item : {};
+  var name = String(obj.name || "").trim();
+  var region = normalizeCloudRegion(obj.region || fallbackRegion || "北區");
+  var group = String(obj.group || "").trim();
+  if (group !== "直賣" && group !== "經銷") group = "";
+  var email = String(obj.email || "").trim().toLowerCase();
+  var entry = {
+    id: String(obj.id || name).trim() || name,
+    name: name,
+    group: group,
+    region: region,
+    isManager: !!obj.isManager,
+    email: email
+  };
+  if (obj.deactivated_at) {
+    entry.deactivated_at = String(obj.deactivated_at);
+  }
+  return entry;
+}
+
+/**
+ * 計算呼叫者真實權限與所屬區域（嚴格落實選項 A：非管理員主管僅能管理本人所屬區域）
+ */
+function getUserAuthorizedScope(auth, sharedSettings) {
+  var settings = sharedSettings && typeof sharedSettings === "object" ? sharedSettings : {};
+  var mgrList = Array.isArray(settings.manager_sales) ? settings.manager_sales : [];
+  var activeList = Array.isArray(settings.salespersons_order) ? settings.salespersons_order : [];
+  var isAdmin = auth.role === "admin";
+  var isManager = isAdmin || auth.role === "manager" || mgrList.indexOf(auth.salesName) !== -1;
+  var region = "北區";
+  for (var i = 0; i < activeList.length; i++) {
+    if (activeList[i] && String(activeList[i].name || "").trim() === auth.salesName) {
+      region = normalizeCloudRegion(activeList[i].region);
+      break;
+    }
+  }
+  return {
+    isAdmin: isAdmin,
+    isManager: isManager,
+    region: region
+  };
+}
+
+function getSalespersonRegionInSettings(salesName, sharedSettings) {
+  var settings = sharedSettings && typeof sharedSettings === "object" ? sharedSettings : {};
+  var target = String(salesName || "").trim();
+  var activeList = Array.isArray(settings.salespersons_order) ? settings.salespersons_order : [];
+  for (var i = 0; i < activeList.length; i++) {
+    if (activeList[i] && String(activeList[i].name || "").trim() === target) {
+      return normalizeCloudRegion(activeList[i].region);
+    }
+  }
+  var deactList = Array.isArray(settings.deactivated_salespersons) ? settings.deactivated_salespersons : [];
+  for (var j = 0; j < deactList.length; j++) {
+    if (deactList[j] && String(deactList[j].name || "").trim() === target) {
+      return normalizeCloudRegion(deactList[j].region);
+    }
+  }
+  return "北區";
+}
+
+/**
+ * 依呼叫者角色與所屬營運區域過濾戰情看板雙表格（防止一般業務在本機快取看見他人出貨明細，並修復中南區主管表格同步）
+ */
+function filterScoreboardGridsForScope(scoreboardGrids, scope, salesName) {
+  if (!scoreboardGrids || typeof scoreboardGrids !== "object") {
+    return null;
+  }
+  if (scope && scope.isAdmin) {
+    return scoreboardGrids;
+  }
+
+  var userRegion = normalizeCloudRegion(scope && scope.region ? scope.region : "北區");
+  var regMap = (scoreboardGrids.grids_by_region && typeof scoreboardGrids.grids_by_region === "object")
+    ? scoreboardGrids.grids_by_region
+    : null;
+  var regPack = (regMap && regMap[userRegion] && typeof regMap[userRegion] === "object")
+    ? regMap[userRegion]
+    : null;
+
+  var regTargets = [];
+  var regShipments = [];
+  if (regPack) {
+    regTargets = Array.isArray(regPack.targets_grid) ? regPack.targets_grid : [];
+    regShipments = Array.isArray(regPack.shipments_grid) ? regPack.shipments_grid : [];
+  } else if (userRegion === "北區") {
+    regTargets = Array.isArray(scoreboardGrids.targets_grid) ? scoreboardGrids.targets_grid : [];
+    regShipments = Array.isArray(scoreboardGrids.shipments_grid) ? scoreboardGrids.shipments_grid : [];
+  }
+
+  var updatedAt = (regPack && regPack.updated_at) || scoreboardGrids.updated_at || "";
+  var updatedBy = (regPack && regPack.updated_by) || scoreboardGrids.updated_by || "";
+
+  if (scope && scope.isManager) {
+    var regionGridsMap = {};
+    regionGridsMap[userRegion] = {
+      targets_grid: regTargets,
+      shipments_grid: regShipments,
+      updated_at: updatedAt,
+      updated_by: updatedBy
+    };
+    return {
+      targets_grid: regTargets,
+      shipments_grid: regShipments,
+      grids_by_region: regionGridsMap,
+      updated_at: updatedAt,
+      updated_by: updatedBy,
+      scoped_region: userRegion
+    };
+  }
+
+  function cellText(cell) {
+    if (cell && typeof cell === "object" && cell.val !== undefined) {
+      return String(cell.val || "").trim();
+    }
+    return String(cell || "").trim();
+  }
+
+  function rowText(row) {
+    if (!Array.isArray(row)) return "";
+    var parts = [];
+    for (var i = 0; i < row.length; i++) {
+      var t = cellText(row[i]);
+      if (t) parts.push(t);
+    }
+    return parts.join(" ");
+  }
+
+  var cleanSales = String(salesName || "").trim();
+
+  // 1. 過濾挑戰目標總表：保留表頭、轄區合計列、三大自製品彙總列，以及本人專屬目標列
+  var filteredTargets = [];
+  if (regTargets.length > 0) {
+    var headerIdx = -1;
+    var totalIdx = -1;
+    for (var r = 0; r < regTargets.length; r++) {
+      var txt = rowText(regTargets[r]);
+      if (headerIdx === -1 && (txt.indexOf("營業員") !== -1 || (txt.indexOf("項次") !== -1 && txt.indexOf("目標") !== -1))) {
+        headerIdx = r;
+        continue;
+      }
+      if (totalIdx === -1 && r > headerIdx && (txt.indexOf("合計") !== -1 || txt.indexOf("總計") !== -1)) {
+        totalIdx = r;
+        break;
+      }
+    }
+    for (var tr = 0; tr < regTargets.length; tr++) {
+      var tRow = regTargets[tr];
+      var tTxt = rowText(tRow);
+      var isHeaderPart = (headerIdx >= 0) ? (tr <= headerIdx) : (tr === 0);
+      var isSummaryPart = (totalIdx >= 0) ? (tr >= totalIdx) : (
+        tTxt.indexOf("合計") !== -1 || tTxt.indexOf("總計") !== -1 ||
+        tTxt.indexOf("自製品") !== -1 || tTxt.indexOf("LEB") !== -1 ||
+        tTxt.indexOf("LNH") !== -1 || tTxt.indexOf("LPN") !== -1 ||
+        tTxt.indexOf("LPB") !== -1 || tTxt.indexOf("PLC") !== -1
+      );
+      var isSelfRow = !!(cleanSales && tTxt.indexOf(cleanSales) !== -1);
+      if (isHeaderPart || isSummaryPart || isSelfRow) {
+        filteredTargets.push(tRow);
+      }
+    }
+  }
+
+  // 2. 過濾產品出貨明細表：僅保留表頭與登入者本人的出貨明細與個人小計，完全濾除他人客戶與出貨金額
+  var filteredShipments = [];
+  if (regShipments.length > 0) {
+    var shipHeaderEnd = -1;
+    for (var sr = 0; sr < Math.min(5, regShipments.length); sr++) {
+      var sTxt = rowText(regShipments[sr]);
+      if (sTxt.indexOf("出貨金額") !== -1 || sTxt.indexOf("營業員") !== -1 || sTxt.indexOf("產品別") !== -1) {
+        shipHeaderEnd = sr;
+      }
+    }
+    var currentOwner = "";
+    for (var si = 0; si < regShipments.length; si++) {
+      var sRow = regShipments[si];
+      if (si <= shipHeaderEnd) {
+        filteredShipments.push(sRow);
+        continue;
+      }
+      var col0 = Array.isArray(sRow) ? cellText(sRow[0]) : "";
+      if (col0) {
+        currentOwner = col0;
+      }
+      if (cleanSales && currentOwner && currentOwner.indexOf(cleanSales) !== -1) {
+        filteredShipments.push(sRow);
+      }
+    }
+  }
+
+  return {
+    targets_grid: filteredTargets,
+    shipments_grid: filteredShipments,
+    updated_at: updatedAt,
+    updated_by: updatedBy,
+    scoped_region: userRegion,
+    scoped_personal_only: true
+  };
+}
+
+/**
+ * 讀取工作區資料：回傳共用主檔（可選）＋ 授權與分區範圍內之業務個人隔離資料
+ */
+function handlePullWorkspace(auth, req) {
+  var folders = ensureCloudFolderStructure();
+  var includeProducts = req.include_products === true;
+  var props = PropertiesService.getScriptProperties();
+  var existingSettings = readJsonFileInFolder(folders.sharedFolder, "system_settings.json", {});
+  var liveRoster = readFullRosterFromRegionalSheets(props, { useCache: true });
+  var sharedSettings = buildSharedSettingsFromRoster(existingSettings, liveRoster);
+  var scope = getUserAuthorizedScope(auth, sharedSettings);
+
+  var reqTarget = String(req.target_sales || "").trim();
+  var targetSales = auth.salesName;
+  if (scope.isAdmin) {
+    targetSales = reqTarget || auth.salesName;
+  } else if (scope.isManager) {
+    if (!reqTarget || reqTarget === "ALL") {
+      targetSales = reqTarget === "ALL" ? "ALL" : auth.salesName;
+    } else if (reqTarget === auth.salesName || getSalespersonRegionInSettings(reqTarget, sharedSettings) === scope.region) {
+      targetSales = reqTarget;
+    } else {
+      return createJsonOutput({
+        status: "error",
+        code: 403,
+        msg: "[跨區禁止] 所屬區域主管僅可存取「" + scope.region + "」轄區資料。"
+      });
+    }
+  }
+
+  var sharedProducts = null;
+  if (includeProducts) {
+    var prodWrap = readJsonFileInFolder(folders.sharedFolder, "products_master.json", null);
+    if (prodWrap && Array.isArray(prodWrap.products)) {
+      sharedProducts = prodWrap.products;
+    }
+  }
+
+  var allowedNamesForRegion = {};
+  if (!scope.isAdmin && scope.isManager && targetSales === "ALL") {
+    allowedNamesForRegion[auth.salesName] = true;
+    var actArr = Array.isArray(sharedSettings.salespersons_order) ? sharedSettings.salespersons_order : [];
+    for (var ai = 0; ai < actArr.length; ai++) {
+      if (actArr[ai] && actArr[ai].name && normalizeCloudRegion(actArr[ai].region) === scope.region) {
+        allowedNamesForRegion[String(actArr[ai].name).trim()] = true;
+      }
+    }
+    var deactArr = Array.isArray(sharedSettings.deactivated_salespersons) ? sharedSettings.deactivated_salespersons : [];
+    for (var di = 0; di < deactArr.length; di++) {
+      if (deactArr[di] && deactArr[di].name && normalizeCloudRegion(deactArr[di].region) === scope.region) {
+        allowedNamesForRegion[String(deactArr[di].name).trim()] = true;
+      }
+    }
+  }
+
+  var salesDataByPerson = {};
+  if ((scope.isAdmin || scope.isManager) && targetSales === "ALL") {
+    var fileIter = folders.salesFolder.getFiles();
+    while (fileIter.hasNext()) {
+      var f = fileIter.next();
+      var fName = f.getName();
+      if (fName.indexOf("sales_data_") === 0 && fName.slice(-5) === ".json") {
+        try {
+          var parsed = JSON.parse(f.getBlob().getDataAsString("UTF-8"));
+          if (parsed && parsed.owner_sales) {
+            if (scope.isAdmin || allowedNamesForRegion[parsed.owner_sales]) {
+              salesDataByPerson[parsed.owner_sales] = parsed;
+            }
+          }
+        } catch (e) {}
+      }
+    }
+  } else {
+    var safeFile = sanitizeSalesFileName(targetSales);
+    var personalData = readJsonFileInFolder(
+      folders.salesFolder,
+      safeFile,
+      createEmptySalesBucket(targetSales)
+    );
+    salesDataByPerson[targetSales] = personalData;
+  }
+
+  // 讀取戰情看板雙表格（挑戰目標總表與產品出貨明細表）與業績預測三表歸戶底數
+  var scoreboardGrids = readJsonFileInFolder(folders.sharedFolder, "scoreboard_grids.json", null);
+  var scopedScoreboardGrids = filterScoreboardGridsForScope(scoreboardGrids, scope, targetSales);
+  var fullForecastBase = readJsonFileInFolder(folders.sharedFolder, "erp_actuals_and_backlog.json", null);
+  var scopedForecastBase = null;
+  if (fullForecastBase && fullForecastBase.base_by_sales) {
+    if (scope.isAdmin && targetSales === "ALL") {
+      scopedForecastBase = fullForecastBase;
+    } else if (scope.isManager && targetSales === "ALL") {
+      var regionSlice = {};
+      for (var sKey in fullForecastBase.base_by_sales) {
+        if (Object.prototype.hasOwnProperty.call(fullForecastBase.base_by_sales, sKey)) {
+          if (allowedNamesForRegion[sKey]) {
+            regionSlice[sKey] = fullForecastBase.base_by_sales[sKey];
+          }
+        }
+      }
+      scopedForecastBase = {
+        updated_at: fullForecastBase.updated_at || "",
+        reference_month: fullForecastBase.reference_month || "",
+        base_by_sales: regionSlice
+      };
+    } else {
+      var singleSlice = {};
+      if (fullForecastBase.base_by_sales[targetSales]) {
+        singleSlice[targetSales] = fullForecastBase.base_by_sales[targetSales];
+      }
+      scopedForecastBase = {
+        updated_at: fullForecastBase.updated_at || "",
+        reference_month: fullForecastBase.reference_month || "",
+        base_by_sales: singleSlice
+      };
+    }
+  }
+
+  var responseSettings = sharedSettings;
+  if (!scope.isAdmin && !scope.isManager) {
+    // 一般業務僅回傳公開姓名、通路與區域，遮蔽同仁個人電子郵件
+    responseSettings = JSON.parse(JSON.stringify(sharedSettings || {}));
+    if (Array.isArray(responseSettings.salespersons_order)) {
+      responseSettings.salespersons_order = responseSettings.salespersons_order.map(function(item) {
+        var copy = Object.assign({}, item || {});
+        delete copy.email;
+        return copy;
+      });
+    }
+    if (Array.isArray(responseSettings.deactivated_salespersons)) {
+      responseSettings.deactivated_salespersons = responseSettings.deactivated_salespersons.map(function(item) {
+        var copy = Object.assign({}, item || {});
+        delete copy.email;
+        return copy;
+      });
+    }
+  }
+
+  return createJsonOutput({
+    status: "ok",
+    user: {
+      email: auth.email,
+      sales_name: auth.salesName,
+      role: scope.isAdmin ? "admin" : (scope.isManager ? "manager" : "sales"),
+      region: scope.region
+    },
+    target_sales: targetSales,
+    shared_settings: responseSettings,
+    shared_products: sharedProducts,
+    scoreboard_grids: scopedScoreboardGrids,
+    forecast_base: scopedForecastBase,
+    sales_data_by_person: salesDataByPerson,
+    synced_at: new Date().toISOString()
+  });
+}
+
+function padSeq3(n) {
+  var s = String(parseInt(n, 10) || 1);
+  while (s.length < 3) s = "0" + s;
+  return s;
+}
+
+function padRev2(n) {
+  var s = String(parseInt(n, 10) || 0);
+  while (s.length < 2) s = "0" + s;
+  return s;
+}
+
+/**
+ * 透過共用中央發號帳本 (quote_seq_ledger.json) 確保跨業務同前綴單號絕對唯一不撞號
+ * 帳本僅保存前綴最大序號與前綴序號歸屬業務名，不含任何客戶全名、產品或價格機密
+ */
+function ensureUniqueQuotesWithCentralLedger(sharedFolder, targetSales, quotesList) {
+  var ledger = readJsonFileInFolder(sharedFolder, "quote_seq_ledger.json", {
+    max_seq_by_prefix: {},
+    seq_owners: {}
+  });
+  if (!ledger.max_seq_by_prefix) ledger.max_seq_by_prefix = {};
+  if (!ledger.seq_owners) ledger.seq_owners = {};
+
+  var ledgerChanged = false;
+  var reassigned = [];
+
+  for (var i = 0; i < quotesList.length; i++) {
+    var q = quotesList[i];
+    if (!q || !q.quote_no) continue;
+    var prefix = String(q.prefix || "").trim();
+    var seq = parseInt(q.sequence, 10) || 0;
+    var rev = parseInt(q.revision, 10) || 0;
+    if (!prefix || seq <= 0) continue;
+
+    var seqKey = prefix + "-" + padSeq3(seq);
+    var currentOwner = ledger.seq_owners[seqKey];
+
+    if (!currentOwner) {
+      // 尚未有人登記此流水號：登記給當前業務
+      ledger.seq_owners[seqKey] = targetSales;
+      var curMax = parseInt(ledger.max_seq_by_prefix[prefix], 10) || 0;
+      if (seq > curMax) ledger.max_seq_by_prefix[prefix] = seq;
+      ledgerChanged = true;
+    } else if (currentOwner !== targetSales) {
+      // 跨業務同前綴撞號：自動順延配發新流水號，保留各自業務機密與單號唯一性
+      var nextSeq = (parseInt(ledger.max_seq_by_prefix[prefix], 10) || 0) + 1;
+      while (ledger.seq_owners[prefix + "-" + padSeq3(nextSeq)] &&
+             ledger.seq_owners[prefix + "-" + padSeq3(nextSeq)] !== targetSales) {
+        nextSeq++;
+      }
+      var oldQuoteNo = String(q.quote_no);
+      var newQuoteNo = prefix + "-" + padSeq3(nextSeq) + "-" + padRev2(rev);
+      q.sequence = nextSeq;
+      q.quote_no = newQuoteNo;
+      if (Array.isArray(q.items)) {
+        for (var m = 0; m < q.items.length; m++) {
+          if (q.items[m]) q.items[m].quote_no = newQuoteNo;
+        }
+      }
+      ledger.max_seq_by_prefix[prefix] = Math.max(
+        parseInt(ledger.max_seq_by_prefix[prefix], 10) || 0,
+        nextSeq
+      );
+      ledger.seq_owners[prefix + "-" + padSeq3(nextSeq)] = targetSales;
+      ledgerChanged = true;
+      reassigned.push({ old_quote_no: oldQuoteNo, new_quote_no: newQuoteNo, sequence: nextSeq });
+    } else {
+      var existMax = parseInt(ledger.max_seq_by_prefix[prefix], 10) || 0;
+      if (seq > existMax) {
+        ledger.max_seq_by_prefix[prefix] = seq;
+        ledgerChanged = true;
+      }
+    }
+  }
+
+  if (ledgerChanged) {
+    ledger.updated_at = new Date().toISOString();
+    writeJsonFileInFolder(sharedFolder, "quote_seq_ledger.json", ledger);
+  }
+  return reassigned;
+}
+
+/**
+ * 寫入業務個人資料檔（內建排隊號碼牌 LockService、中央單號防撞帳本與歷史版次保留保護）
+ */
+function handleSyncSalesData(auth, req) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(15000)) {
+    return createJsonOutput({
+      status: "error",
+      code: 429,
+      msg: "[系統忙碌] 目前正有其他同仁執行雲端存檔排隊中，請過 2 秒後再試一次。"
+    });
+  }
+
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var folders = ensureCloudFolderStructure();
+    var existingSettings = readJsonFileInFolder(folders.sharedFolder, "system_settings.json", {});
+    var liveRoster = readFullRosterFromRegionalSheets(props, { useCache: true });
+    var liveSettings = buildSharedSettingsFromRoster(existingSettings, liveRoster);
+    var scope = getUserAuthorizedScope(auth, liveSettings);
+
+    var targetSales = String(req.target_sales || "").trim() || auth.salesName;
+    if (!scope.isManager) {
+      targetSales = auth.salesName;
+    } else if (!scope.isAdmin && targetSales !== auth.salesName) {
+      if (getSalespersonRegionInSettings(targetSales, liveSettings) !== scope.region) {
+        return createJsonOutput({
+          status: "error",
+          code: 403,
+          msg: "[跨區禁止] 區域主管僅可存取「" + scope.region + "」轄區資料。"
+        });
+      }
+    }
+
+    var safeFile = sanitizeSalesFileName(targetSales);
+    var currentCloud = readJsonFileInFolder(
+      folders.salesFolder,
+      safeFile,
+      createEmptySalesBucket(targetSales)
+    );
+    var incoming = req.payload || {};
+    var reassignedQuotes = [];
+
+    // 1. 報價單經中央發號帳本防撞檢查後，採用 quote_no 唯一單號合併（保護 Append-Only 歷史版次）
+    if (Array.isArray(incoming.quotations)) {
+      reassignedQuotes = ensureUniqueQuotesWithCentralLedger(
+        folders.sharedFolder,
+        targetSales,
+        incoming.quotations
+      );
+      var quoteMap = {};
+      var existingQuotes = Array.isArray(currentCloud.quotations) ? currentCloud.quotations : [];
+      for (var i = 0; i < existingQuotes.length; i++) {
+        var eq = existingQuotes[i];
+        if (eq && eq.quote_no) quoteMap[String(eq.quote_no)] = eq;
+      }
+      for (var j = 0; j < incoming.quotations.length; j++) {
+        var iq = incoming.quotations[j];
+        if (iq && iq.quote_no) quoteMap[String(iq.quote_no)] = iq;
+      }
+      var mergedQuotes = [];
+      for (var qKey in quoteMap) {
+        if (Object.prototype.hasOwnProperty.call(quoteMap, qKey)) {
+          mergedQuotes.push(quoteMap[qKey]);
+        }
+      }
+      mergedQuotes.sort(function(a, b) {
+        var idA = Number(a.id) || 0;
+        var idB = Number(b.id) || 0;
+        if (idA !== idB) return idB - idA;
+        return String(b.quote_date || b.created_at || "").localeCompare(String(a.quote_date || a.created_at || ""));
+      });
+      currentCloud.quotations = mergedQuotes;
+    }
+
+    // 2. 更新該業務名下其餘標準資料表陣列（內建防空白陣列洗白既有雲端資料保護鎖）
+    var allowEmptyKeys = Array.isArray(req.allow_empty_keys) ? req.allow_empty_keys : [];
+    var protectedEmptyKeys = [];
+    var listKeys = [
+      "customers",
+      "deactivated_customers",
+      "drafts",
+      "special_products",
+      "daily_reports",
+      "opportunities",
+      "deals",
+      "special_price_apps",
+      "sales_forecasts"
+    ];
+    if (scope.isAdmin || scope.isManager) {
+      listKeys.push("driver_metrics", "driver_requests");
+    }
+    for (var k = 0; k < listKeys.length; k++) {
+      var keyName = listKeys[k];
+      if (Array.isArray(incoming[keyName])) {
+        var existingArr = Array.isArray(currentCloud[keyName]) ? currentCloud[keyName] : [];
+        if (incoming[keyName].length === 0 && existingArr.length > 0 && allowEmptyKeys.indexOf(keyName) === -1) {
+          protectedEmptyKeys.push(keyName);
+          continue;
+        }
+        currentCloud[keyName] = incoming[keyName];
+      }
+    }
+
+    // 一般業務不可直接覆寫領先指標目標、28 天鎖定或審核狀態，僅允許回報實績與新增待審申請
+    if (!scope.isAdmin && !scope.isManager) {
+      if (Array.isArray(incoming.driver_metrics)) {
+        var existingMetrics = Array.isArray(currentCloud.driver_metrics) ? currentCloud.driver_metrics : [];
+        if (existingMetrics.length === 0) {
+          currentCloud.driver_metrics = incoming.driver_metrics;
+        } else {
+          var nextMetrics = existingMetrics.map(function(em) { return Object.assign({}, em); });
+          for (var mi = 0; mi < incoming.driver_metrics.length; mi++) {
+            var incM = incoming.driver_metrics[mi];
+            if (!incM) continue;
+            var matchedMetric = null;
+            for (var ei = 0; ei < nextMetrics.length; ei++) {
+              if ((incM.id && String(nextMetrics[ei].id) === String(incM.id)) ||
+                  (incM.product_line && nextMetrics[ei].product_line === incM.product_line)) {
+                matchedMetric = nextMetrics[ei];
+                break;
+              }
+            }
+            if (matchedMetric) {
+              var newActual = Number(incM.actual_val);
+              if (!isNaN(newActual) && newActual >= 0) {
+                matchedMetric.actual_val = newActual;
+                var tgtVal = Number(matchedMetric.target_val) || 0;
+                var pct = tgtVal > 0 ? Math.round((newActual / tgtVal) * 1000) / 10 : 0;
+                matchedMetric.rate_pct = pct;
+                if (pct >= 100) {
+                  matchedMetric.traffic_light = "green";
+                  matchedMetric.light_text = "達標";
+                  matchedMetric.bar_class = "bar-success";
+                } else if (pct >= 80) {
+                  matchedMetric.traffic_light = "yellow";
+                  matchedMetric.light_text = "預警";
+                  matchedMetric.bar_class = "bar-warning";
+                } else {
+                  matchedMetric.traffic_light = "red";
+                  matchedMetric.light_text = "未達標";
+                  matchedMetric.bar_class = "bar-danger";
+                }
+              }
+            } else {
+              nextMetrics.push(incM);
+            }
+          }
+          currentCloud.driver_metrics = nextMetrics;
+        }
+      }
+
+      if (Array.isArray(incoming.driver_requests)) {
+        var existingReqs = Array.isArray(currentCloud.driver_requests) ? currentCloud.driver_requests : [];
+        var existingReqIds = {};
+        for (var er = 0; er < existingReqs.length; er++) {
+          if (existingReqs[er] && existingReqs[er].id !== undefined) {
+            existingReqIds[String(existingReqs[er].id)] = true;
+          }
+        }
+        var mergedReqs = existingReqs.slice();
+        for (var ir = 0; ir < incoming.driver_requests.length; ir++) {
+          var incR = incoming.driver_requests[ir];
+          if (!incR || incR.id === undefined) continue;
+          var rId = String(incR.id);
+          if (!existingReqIds[rId]) {
+            var safeReq = Object.assign({}, incR, {
+              sales_name: targetSales,
+              review_status: "待審核",
+              reviewer_name: "",
+              reviewer_comment: "",
+              reviewed_at: ""
+            });
+            mergedReqs.push(safeReq);
+            existingReqIds[rId] = true;
+          }
+        }
+        currentCloud.driver_requests = mergedReqs;
+      }
+    }
+
+    if (incoming.quotation_prefs && typeof incoming.quotation_prefs === "object") {
+      currentCloud.quotation_prefs = incoming.quotation_prefs;
+    }
+
+    currentCloud.owner_sales = targetSales;
+    currentCloud.updated_at = new Date().toISOString();
+    currentCloud.updated_by_email = auth.email;
+
+    writeJsonFileInFolder(folders.salesFolder, safeFile, currentCloud);
+
+    // 若管理員同步更新共用系統設定，一併寫入共用設定檔
+    if (auth.role === "admin" && incoming.shared_settings && typeof incoming.shared_settings === "object") {
+      var curSettings = readJsonFileInFolder(folders.sharedFolder, "system_settings.json", {});
+      for (var sk in incoming.shared_settings) {
+        if (Object.prototype.hasOwnProperty.call(incoming.shared_settings, sk)) {
+          curSettings[sk] = incoming.shared_settings[sk];
+        }
+      }
+      curSettings.updated_at = new Date().toISOString();
+      writeJsonFileInFolder(folders.sharedFolder, "system_settings.json", curSettings);
+    }
+
+    return createJsonOutput({
+      status: "ok",
+      target_sales: targetSales,
+      reassigned_quotes: reassignedQuotes,
+      protected_empty_keys: protectedEmptyKeys,
+      saved_at: currentCloud.updated_at,
+      msg: "已安全同步儲存至 Google 雲端硬碟（" + folders.rootName + "）"
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * 管理員專用：初始化上傳標準產品牌價庫與業務基準資料至正式雲端資料庫資料夾
+ */
+function handleAdminSeedSharedData(auth, req) {
+  if (auth.role !== "admin") {
+    return createJsonOutput({
+      status: "error",
+      code: 403,
+      msg: "[權限不足] 僅限系統管理員可執行共用基準資料初始化。"
+    });
+  }
+
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) {
+    return createJsonOutput({
+      status: "error",
+      code: 429,
+      msg: "[系統忙碌] 雲端鎖定排隊中，請稍候再試。"
+    });
+  }
+
+  try {
+    var folders = ensureCloudFolderStructure();
+    var prodCount = 0;
+    if (Array.isArray(req.products) && req.products.length > 0) {
+      prodCount = req.products.length;
+      writeJsonFileInFolder(folders.sharedFolder, "products_master.json", {
+        updated_at: new Date().toISOString(),
+        updated_by: auth.email,
+        count: prodCount,
+        products: req.products
+      });
+    }
+
+    if (req.shared_settings && typeof req.shared_settings === "object") {
+      writeJsonFileInFolder(folders.sharedFolder, "system_settings.json", req.shared_settings);
+    }
+
+    var seededSalesCount = 0;
+    if (req.sales_seed_map && typeof req.sales_seed_map === "object") {
+      for (var sName in req.sales_seed_map) {
+        if (Object.prototype.hasOwnProperty.call(req.sales_seed_map, sName)) {
+          var sFile = sanitizeSalesFileName(sName);
+          // 安全保護：若雲端已有該業務檔案且未勾選強制覆寫，僅在檔案不存在時建立初始副本
+          var alreadyExists = folders.salesFolder.getFilesByName(sFile).hasNext();
+          if (!alreadyExists || req.overwrite_existing === true) {
+            var bucket = createEmptySalesBucket(sName);
+            var src = req.sales_seed_map[sName] || {};
+            if (Array.isArray(src.customers)) bucket.customers = src.customers;
+            if (Array.isArray(src.quotations)) bucket.quotations = src.quotations;
+            if (Array.isArray(src.drafts)) bucket.drafts = src.drafts;
+            if (Array.isArray(src.special_products)) bucket.special_products = src.special_products;
+            if (Array.isArray(src.daily_reports)) bucket.daily_reports = src.daily_reports;
+            if (Array.isArray(src.deals)) bucket.deals = src.deals;
+            writeJsonFileInFolder(folders.salesFolder, sFile, bucket);
+            seededSalesCount++;
+          }
+        }
+      }
+    }
+
+    return createJsonOutput({
+      status: "ok",
+      root_folder: folders.rootName,
+      product_count: prodCount,
+      seeded_sales_count: seededSalesCount,
+      msg: "已完成正式雲端資料庫初始化（產品 " + prodCount + " 筆，業務個人庫 " + seededSalesCount + " 位）。"
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * 管理員／主管專用：上傳聚合後之 ERP 三表（發票實績、整年銷售、客戶注文殘）統計底數
+ */
+function handleAdminUploadForecastBase(auth, req) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) {
+    return createJsonOutput({
+      status: "error",
+      code: 429,
+      msg: "[系統忙碌] 雲端鎖定排隊中，請稍候再試。"
+    });
+  }
+
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var folders = ensureCloudFolderStructure();
+    var existingSettings = readJsonFileInFolder(folders.sharedFolder, "system_settings.json", {});
+    var liveRoster = readFullRosterFromRegionalSheets(props, { useCache: true });
+    var liveSettings = buildSharedSettingsFromRoster(existingSettings, liveRoster);
+    var scope = getUserAuthorizedScope(auth, liveSettings);
+
+    if (!scope.isAdmin && !scope.isManager) {
+      return createJsonOutput({
+        status: "error",
+        code: 403,
+        msg: "[權限不足] 僅限主管或管理員可更新業績預測 ERP 實績與注文殘底數。"
+      });
+    }
+
+    var baseObj = req.forecast_base || {};
+    var incomingBySales = (baseObj.base_by_sales && typeof baseObj.base_by_sales === "object") ? baseObj.base_by_sales : {};
+    var existingForecast = readJsonFileInFolder(folders.sharedFolder, "erp_actuals_and_backlog.json", null);
+    var finalBySales = {};
+
+    if (scope.isAdmin) {
+      finalBySales = incomingBySales;
+    } else {
+      // 區域主管僅可更新本人轄區業務之 ERP 底數，保留其他區域原有資料
+      if (existingForecast && existingForecast.base_by_sales && typeof existingForecast.base_by_sales === "object") {
+        for (var exKey in existingForecast.base_by_sales) {
+          if (Object.prototype.hasOwnProperty.call(existingForecast.base_by_sales, exKey)) {
+            finalBySales[exKey] = existingForecast.base_by_sales[exKey];
+          }
+        }
+      }
+      for (var inKey in incomingBySales) {
+        if (Object.prototype.hasOwnProperty.call(incomingBySales, inKey)) {
+          if (getSalespersonRegionInSettings(inKey, liveSettings) === scope.region) {
+            finalBySales[inKey] = incomingBySales[inKey];
+          }
+        }
+      }
+    }
+
+    var toSave = {
+      updated_at: new Date().toISOString(),
+      updated_by: auth.email,
+      reference_month: String(baseObj.reference_month || (existingForecast && existingForecast.reference_month) || ""),
+      summary: scope.isAdmin ? (baseObj.summary || {}) : ((existingForecast && existingForecast.summary) || baseObj.summary || {}),
+      base_by_sales: finalBySales
+    };
+    writeJsonFileInFolder(folders.sharedFolder, "erp_actuals_and_backlog.json", toSave);
+    return createJsonOutput({
+      status: "ok",
+      updated_at: toSave.updated_at,
+      msg: scope.isAdmin ? "已將 ERP 三表歸戶底數同步至雲端資料庫。" : ("已將「" + scope.region + "」轄區 ERP 三表歸戶底數同步至雲端資料庫。")
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * 管理員專用：批次匯入並更新全公司共用「公司發行牌價表」(products_master.json)
+ */
+function handleAdminUploadProductsMaster(auth, req) {
+  if (auth.role !== "admin") {
+    return createJsonOutput({
+      status: "error",
+      code: 403,
+      msg: "[權限不足] 僅限系統管理員可更新全公司發行標準牌價表。"
+    });
+  }
+
+  var products = req.products;
+  if (!Array.isArray(products) || products.length === 0) {
+    return createJsonOutput({
+      status: "error",
+      code: 400,
+      msg: "[資料防呆] 禁止上傳空白的公司發行牌價表。"
+    });
+  }
+
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) {
+    return createJsonOutput({
+      status: "error",
+      code: 429,
+      msg: "[系統忙碌] 雲端鎖定排隊中，請稍候再試。"
+    });
+  }
+
+  try {
+    var folders = ensureCloudFolderStructure();
+    var nowIso = new Date().toISOString();
+    writeJsonFileInFolder(folders.sharedFolder, "products_master.json", {
+      updated_at: nowIso,
+      updated_by: auth.email,
+      count: products.length,
+      products: products
+    });
+    return createJsonOutput({
+      status: "ok",
+      root_folder: folders.rootName,
+      product_count: products.length,
+      updated_at: nowIso,
+      msg: "已將公司發行牌價表（共 " + products.length + " 筆）同步寫入正式雲端資料庫。"
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * 將特定區域的在職、停用與管理員保護列完整寫入對應的 Google 試算表分頁（第 2 列起覆寫並清除多餘舊列）
+ */
+function writeRegionSheetRows(sheet, protectedAdminRows, activeRows, deactivatedRows) {
+  var todayStr = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy-MM-dd");
+  var rows = [];
+
+  for (var p = 0; p < protectedAdminRows.length; p++) {
+    var pa = protectedAdminRows[p];
+    rows.push([
+      pa[0] || "",
+      pa[1] || "系統管理員",
+      pa[2] || "管理員",
+      pa[3] || "",
+      pa[4] || "在職",
+      pa[5] || todayStr
+    ]);
+  }
+
+  for (var i = 0; i < activeRows.length; i++) {
+    var act = activeRows[i];
+    rows.push([
+      String(act.email || "").trim().toLowerCase(),
+      String(act.name || "").trim(),
+      act.isManager ? "主管" : "",
+      act.group || "",
+      "在職",
+      todayStr
+    ]);
+  }
+
+  for (var j = 0; j < deactivatedRows.length; j++) {
+    var deact = deactivatedRows[j];
+    rows.push([
+      String(deact.email || "").trim().toLowerCase(),
+      String(deact.name || "").trim(),
+      "停用",
+      deact.group || "",
+      "停用",
+      deact.deactivated_at || todayStr
+    ]);
+  }
+
+  sheet.getRange(1, 1, 1, 6).setValues([REGIONAL_SHEET_HEADERS]);
+  if (sheet.getFrozenRows() < 1) {
+    sheet.setFrozenRows(1);
+  }
+
+  var existingLastRow = sheet.getLastRow();
+  if (rows.length > 0) {
+    sheet.getRange(2, 1, rows.length, 6).setValues(rows);
+  }
+  if (existingLastRow > rows.length + 1) {
+    sheet.getRange(rows.length + 2, 1, existingLastRow - (rows.length + 1), Math.max(sheet.getLastColumn(), 6)).clearContent();
+  }
+}
+
+/**
+ * 儲存業務人員分區名冊、停用名單與管理權限設定（直接雙向寫回 Google 白名單試算表「北區 / 中區 / 南區」分頁）
+ */
+function handleSaveSalespersonsRoster(auth, req) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) {
+    return createJsonOutput({
+      status: "error",
+      code: 429,
+      msg: "[系統忙碌] 雲端鎖定排隊中，請稍候再試。"
+    });
+  }
+
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var folders = ensureCloudFolderStructure();
+    var existingSettings = readJsonFileInFolder(folders.sharedFolder, "system_settings.json", {});
+    var liveRoster = readFullRosterFromRegionalSheets(props);
+    var liveSettings = buildSharedSettingsFromRoster(existingSettings, liveRoster);
+    var scope = getUserAuthorizedScope(auth, liveSettings);
+
+    if (!scope.isAdmin && !scope.isManager) {
+      return createJsonOutput({
+        status: "error",
+        code: 403,
+        msg: "[權限不足] 僅限系統管理員或具數據管理權限之區域主管可維護人員名冊。"
+      });
+    }
+
+    var incomingActiveRaw = Array.isArray(req.salespersons_order) ? req.salespersons_order : [];
+    var incomingDeactRaw = Array.isArray(req.deactivated_salespersons) ? req.deactivated_salespersons : [];
+    var incomingMgrRaw = Array.isArray(req.manager_sales) ? req.manager_sales : [];
+
+    var seenNames = {};
+
+    if (scope.isAdmin) {
+      var reqMgrMap = {};
+      for (var m = 0; m < incomingMgrRaw.length; m++) {
+        var mName = String(incomingMgrRaw[m] || "").trim();
+        if (mName) reqMgrMap[mName] = true;
+      }
+
+      var activeByRegion = { "北區": [], "中區": [], "南區": [] };
+      var deactByRegion = { "北區": [], "中區": [], "南區": [] };
+      var totalActiveCount = 0;
+
+      for (var i = 0; i < incomingActiveRaw.length; i++) {
+        var normAct = normalizeRosterEntry(incomingActiveRaw[i], "北區");
+        if (!normAct.name || seenNames[normAct.name]) continue;
+        seenNames[normAct.name] = true;
+        normAct.isManager = !!(normAct.isManager || reqMgrMap[normAct.name]);
+        activeByRegion[normAct.region].push(normAct);
+        totalActiveCount++;
+      }
+
+      if (totalActiveCount === 0) {
+        return createJsonOutput({
+          status: "error",
+          code: 400,
+          msg: "[資料防呆] 全系統至少需保留一名在職業務人員。"
+        });
+      }
+
+      for (var j = 0; j < incomingDeactRaw.length; j++) {
+        var normDeact = normalizeRosterEntry(incomingDeactRaw[j], "北區");
+        if (!normDeact.name || seenNames[normDeact.name]) continue;
+        seenNames[normDeact.name] = true;
+        normDeact.isManager = false;
+        if (!normDeact.deactivated_at) {
+          normDeact.deactivated_at = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy-MM-dd");
+        }
+        deactByRegion[normDeact.region].push(normDeact);
+      }
+
+      for (var rIdx = 0; rIdx < REGIONAL_SHEET_NAMES.length; rIdx++) {
+        var regKey = REGIONAL_SHEET_NAMES[rIdx];
+        writeRegionSheetRows(
+          liveRoster.sheets[regKey],
+          liveRoster.protectedAdminRowsByRegion[regKey] || [],
+          activeByRegion[regKey],
+          deactByRegion[regKey]
+        );
+      }
+    } else {
+      // 嚴格落實選項 A：非管理員主管強制鎖定在自己所屬區域分頁，絕不碰另外兩區與主管權限
+      var myRegion = scope.region;
+      var existingMgrMap = {};
+      for (var em = 0; em < liveRoster.manager_sales.length; em++) {
+        existingMgrMap[String(liveRoster.manager_sales[em] || "").trim()] = true;
+      }
+
+      var myActive = [];
+      for (var a = 0; a < incomingActiveRaw.length; a++) {
+        var rawAct = incomingActiveRaw[a];
+        if (!rawAct || !rawAct.name) continue;
+        if (rawAct.region && normalizeCloudRegion(rawAct.region) !== myRegion) continue;
+        var normMyAct = normalizeRosterEntry(rawAct, myRegion);
+        normMyAct.region = myRegion;
+        if (!normMyAct.name || seenNames[normMyAct.name]) continue;
+        seenNames[normMyAct.name] = true;
+        normMyAct.isManager = !!existingMgrMap[normMyAct.name];
+        myActive.push(normMyAct);
+      }
+
+      if (myActive.length === 0) {
+        return createJsonOutput({
+          status: "error",
+          code: 400,
+          msg: "[資料防呆] 「" + myRegion + "」至少需保留一名在職業務人員。"
+        });
+      }
+
+      var myDeact = [];
+      for (var d = 0; d < incomingDeactRaw.length; d++) {
+        var rawDeact = incomingDeactRaw[d];
+        if (!rawDeact || !rawDeact.name) continue;
+        if (rawDeact.region && normalizeCloudRegion(rawDeact.region) !== myRegion) continue;
+        var normMyDeact = normalizeRosterEntry(rawDeact, myRegion);
+        normMyDeact.region = myRegion;
+        if (!normMyDeact.name || seenNames[normMyDeact.name]) continue;
+        if (existingMgrMap[normMyDeact.name]) {
+          return createJsonOutput({
+            status: "error",
+            code: 403,
+            msg: "[權限受限] 區域主管不可停用具數據管理權限之人員（" + normMyDeact.name + "），請聯絡系統管理員處理。"
+          });
+        }
+        seenNames[normMyDeact.name] = true;
+        normMyDeact.isManager = false;
+        if (!normMyDeact.deactivated_at) {
+          normMyDeact.deactivated_at = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy-MM-dd");
+        }
+        myDeact.push(normMyDeact);
+      }
+
+      writeRegionSheetRows(
+        liveRoster.sheets[myRegion],
+        liveRoster.protectedAdminRowsByRegion[myRegion] || [],
+        myActive,
+        myDeact
+      );
+    }
+
+    // 遞增白名單快取版號，並重讀剛寫完的 Google 試算表作為唯一真相回傳給前端
+    CacheService.getScriptCache().put("whitelist_rev", String(Date.now()), 21600);
+    var freshRoster = readFullRosterFromRegionalSheets(props);
+    var updatedSettings = buildSharedSettingsFromRoster(existingSettings, freshRoster);
+    updatedSettings.updated_at = new Date().toISOString();
+    updatedSettings.updated_by = auth.salesName;
+
+    writeJsonFileInFolder(folders.sharedFolder, "system_settings.json", updatedSettings);
+
+    return createJsonOutput({
+      status: "ok",
+      msg: "已直接寫回 Google 試算表（北／中／南區分頁）並同步更新登入白名單。",
+      shared_settings: updatedSettings
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * 業務資料交接（支援離職整批交接 & 在職指定客戶交接；做法 3：可勾選移出原業務正常名單並保留來源歷史報價）
+ */
+function handleHandoverSalesData(auth, req) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) {
+    return createJsonOutput({
+      status: "error",
+      code: 429,
+      msg: "[系統忙碌] 雲端鎖定排隊中，請稍候再試。"
+    });
+  }
+
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var folders = ensureCloudFolderStructure();
+    var existingSettings = readJsonFileInFolder(folders.sharedFolder, "system_settings.json", {});
+    var liveRoster = readFullRosterFromRegionalSheets(props, { useCache: true });
+    var sharedSettings = buildSharedSettingsFromRoster(existingSettings, liveRoster);
+    var scope = getUserAuthorizedScope(auth, sharedSettings);
+
+    if (!scope.isAdmin && !scope.isManager) {
+      return createJsonOutput({
+        status: "error",
+        code: 403,
+        msg: "[權限不足] 僅限系統管理員或授權區域主管可執行資料交接。"
+      });
+    }
+
+    var sourceSales = String(req.source_sales || "").trim();
+    var targetSales = String(req.target_sales || "").trim();
+    if (!sourceSales || !targetSales || sourceSales === targetSales) {
+      return createJsonOutput({
+        status: "error",
+        code: 400,
+        msg: "[參數錯誤] 請選擇不同的移交來源業務與接手目標業務。"
+      });
+    }
+
+    var activeList = Array.isArray(sharedSettings.salespersons_order) ? sharedSettings.salespersons_order : [];
+    var targetIsActive = false;
+    for (var ti = 0; ti < activeList.length; ti++) {
+      if (activeList[ti] && String(activeList[ti].name || "").trim() === targetSales) {
+        targetIsActive = true;
+        break;
+      }
+    }
+    if (activeList.length > 0 && !targetIsActive) {
+      return createJsonOutput({
+        status: "error",
+        code: 400,
+        msg: "[防呆攔截] 接手目標業務必須是在職人員（不可交接給停用人員）。"
+      });
+    }
+
+    if (!scope.isAdmin) {
+      var srcReg = getSalespersonRegionInSettings(sourceSales, sharedSettings);
+      var dstReg = getSalespersonRegionInSettings(targetSales, sharedSettings);
+      if (srcReg !== scope.region || dstReg !== scope.region) {
+        return createJsonOutput({
+          status: "error",
+          code: 403,
+          msg: "[跨區禁止] 區域主管僅可於「" + scope.region + "」轄區內部執行資料交接。"
+        });
+      }
+    }
+
+    var mode = req.mode === "customers" ? "customers" : "all";
+    var selectedNames = Array.isArray(req.selected_customer_names)
+      ? req.selected_customer_names.map(function(s) { return String(s || "").trim(); }).filter(function(s) { return s.length > 0; })
+      : [];
+    if (mode === "customers" && selectedNames.length === 0) {
+      return createJsonOutput({
+        status: "error",
+        code: 400,
+        msg: "[資料防呆] 請至少勾選一筆要交接的客戶名稱。"
+      });
+    }
+
+    var selectedSet = {};
+    for (var si = 0; si < selectedNames.length; si++) {
+      selectedSet[selectedNames[si].toLowerCase()] = true;
+    }
+
+    function matchesCustomer(nameVal) {
+      if (mode === "all") return true;
+      var clean = String(nameVal || "").trim().toLowerCase();
+      return clean ? !!selectedSet[clean] : false;
+    }
+
+    var includeCustomers = req.include_customers !== false;
+    var includeQuotations = req.include_quotations !== false;
+    var includeDealsReports = req.include_deals_and_reports !== false;
+    var includeSpecialProducts = (mode === "all") && (req.include_special_products !== false);
+    var deactivateSourceCustomers = !!req.deactivate_source_customers;
+
+    var sourceFile = sanitizeSalesFileName(sourceSales);
+    var targetFile = sanitizeSalesFileName(targetSales);
+    var sourceBucket = readJsonFileInFolder(folders.salesFolder, sourceFile, createEmptySalesBucket(sourceSales));
+    var targetBucket = readJsonFileInFolder(folders.salesFolder, targetFile, createEmptySalesBucket(targetSales));
+    var nowIso = new Date().toISOString();
+
+    var cntCust = 0;
+    var cntQuotes = 0;
+    var cntDeals = 0;
+    var cntReports = 0;
+    var cntProducts = 0;
+    var deactivatedOnSourceCount = 0;
+    var transferredCustKeys = {};
+
+    // 1. 交接客戶名冊（絕不覆蓋接手人既有同名客戶，自動跳過重複）
+    if (includeCustomers) {
+      if (!Array.isArray(targetBucket.customers)) targetBucket.customers = [];
+      var targetCustMap = {};
+      for (var tc = 0; tc < targetBucket.customers.length; tc++) {
+        var existingC = targetBucket.customers[tc];
+        if (existingC && existingC.name) {
+          targetCustMap[String(existingC.name).trim().toLowerCase()] = true;
+        }
+      }
+      var srcCustomers = Array.isArray(sourceBucket.customers) ? sourceBucket.customers : [];
+      for (var sc = 0; sc < srcCustomers.length; sc++) {
+        var cObj = srcCustomers[sc];
+        if (!cObj || !cObj.name) continue;
+        var cKey = String(cObj.name).trim().toLowerCase();
+        if (!matchesCustomer(cObj.name)) continue;
+        transferredCustKeys[cKey] = true;
+        if (targetCustMap[cKey]) continue;
+        var clonedCust = JSON.parse(JSON.stringify(cObj));
+        clonedCust.sales_name = targetSales;
+        clonedCust.handover_from = sourceSales;
+        clonedCust.handover_at = nowIso;
+        clonedCust._modified = true;
+        targetCustMap[cKey] = true;
+        targetBucket.customers.push(clonedCust);
+        cntCust++;
+      }
+    } else if (mode === "customers") {
+      transferredCustKeys = selectedSet;
+    }
+
+    // 2. 交接歷史報價單（依 quote_no 去重，保留原單號與明細供接手人參考與另開新版）
+    if (includeQuotations) {
+      if (!Array.isArray(targetBucket.quotations)) targetBucket.quotations = [];
+      var targetQuoteNos = {};
+      for (var tq = 0; tq < targetBucket.quotations.length; tq++) {
+        var eq = targetBucket.quotations[tq];
+        if (eq && eq.quote_no) targetQuoteNos[String(eq.quote_no).trim()] = true;
+      }
+      var srcQuotes = Array.isArray(sourceBucket.quotations) ? sourceBucket.quotations : [];
+      for (var sq = 0; sq < srcQuotes.length; sq++) {
+        var qObj = srcQuotes[sq];
+        if (!qObj || Number(qObj.is_deleted) === 1) continue;
+        if (!matchesCustomer(qObj.customer_name || qObj.customer)) continue;
+        var qNo = String(qObj.quote_no || "").trim();
+        if (qNo && targetQuoteNos[qNo]) continue;
+        var clonedQuote = JSON.parse(JSON.stringify(qObj));
+        clonedQuote.sales_name = targetSales;
+        clonedQuote.handover_from = sourceSales;
+        clonedQuote.handover_at = nowIso;
+        clonedQuote._modified = true;
+        if (qNo) targetQuoteNos[qNo] = true;
+        targetBucket.quotations.push(clonedQuote);
+        cntQuotes++;
+      }
+    }
+
+    // 3. 交接案件與業務日報
+    if (includeDealsReports) {
+      if (!Array.isArray(targetBucket.deals)) targetBucket.deals = [];
+      var targetDealTags = {};
+      for (var td = 0; td < targetBucket.deals.length; td++) {
+        var dItem = targetBucket.deals[td];
+        if (dItem && dItem.handover_source_key) targetDealTags[dItem.handover_source_key] = true;
+      }
+      var srcDeals = Array.isArray(sourceBucket.deals) ? sourceBucket.deals : [];
+      for (var sd = 0; sd < srcDeals.length; sd++) {
+        var sdObj = srcDeals[sd];
+        if (!sdObj) continue;
+        if (!matchesCustomer(sdObj.customer_name || sdObj.end_user_name || sdObj.customer)) continue;
+        var dTag = sourceSales + "::deal::" + String(sdObj.id || sd);
+        if (targetDealTags[dTag]) continue;
+        var clonedDeal = JSON.parse(JSON.stringify(sdObj));
+        clonedDeal.sales_name = targetSales;
+        clonedDeal.handover_from = sourceSales;
+        clonedDeal.handover_at = nowIso;
+        clonedDeal.handover_source_key = dTag;
+        targetDealTags[dTag] = true;
+        targetBucket.deals.push(clonedDeal);
+        cntDeals++;
+      }
+
+      if (!Array.isArray(targetBucket.daily_reports)) targetBucket.daily_reports = [];
+      var targetRepTags = {};
+      for (var tr = 0; tr < targetBucket.daily_reports.length; tr++) {
+        var rItem = targetBucket.daily_reports[tr];
+        if (rItem && rItem.handover_source_key) targetRepTags[rItem.handover_source_key] = true;
+      }
+      var srcReports = Array.isArray(sourceBucket.daily_reports) ? sourceBucket.daily_reports : [];
+      for (var sr = 0; sr < srcReports.length; sr++) {
+        var srObj = srcReports[sr];
+        if (!srObj) continue;
+        if (!matchesCustomer(srObj.customer || srObj.customer_name)) continue;
+        var rTag = sourceSales + "::rep::" + String(srObj.id || sr);
+        if (targetRepTags[rTag]) continue;
+        var clonedRep = JSON.parse(JSON.stringify(srObj));
+        clonedRep.sales_name = targetSales;
+        clonedRep.handover_from = sourceSales;
+        clonedRep.handover_at = nowIso;
+        clonedRep.handover_source_key = rTag;
+        targetRepTags[rTag] = true;
+        targetBucket.daily_reports.push(clonedRep);
+        cntReports++;
+      }
+    }
+
+    // 4. 個人牌價表（僅整批交接模式）
+    if (includeSpecialProducts) {
+      if (!Array.isArray(targetBucket.special_products)) targetBucket.special_products = [];
+      var targetSpModels = {};
+      for (var tsp = 0; tsp < targetBucket.special_products.length; tsp++) {
+        var sp = targetBucket.special_products[tsp];
+        if (sp && sp.model_no) targetSpModels[String(sp.model_no).trim().toUpperCase()] = true;
+      }
+      var srcSps = Array.isArray(sourceBucket.special_products) ? sourceBucket.special_products : [];
+      for (var ssp = 0; ssp < srcSps.length; ssp++) {
+        var spObj = srcSps[ssp];
+        if (!spObj || !spObj.model_no) continue;
+        var spKey = String(spObj.model_no).trim().toUpperCase();
+        if (targetSpModels[spKey]) continue;
+        var clonedSp = JSON.parse(JSON.stringify(spObj));
+        clonedSp.sales_name = targetSales;
+        clonedSp.handover_from = sourceSales;
+        targetSpModels[spKey] = true;
+        targetBucket.special_products.push(clonedSp);
+        cntProducts++;
+      }
+    }
+
+    // 5. 做法 3：若勾選「交接後移出原業務正常名單」，僅將客戶移至來源業務之停用區，歷史報價與案件全部保留不刪除
+    if (deactivateSourceCustomers && Array.isArray(sourceBucket.customers)) {
+      if (!Array.isArray(sourceBucket.deactivated_customers)) sourceBucket.deactivated_customers = [];
+      var existingSrcDeact = {};
+      for (var dc = 0; dc < sourceBucket.deactivated_customers.length; dc++) {
+        var dcItem = sourceBucket.deactivated_customers[dc];
+        if (dcItem && dcItem.name) existingSrcDeact[String(dcItem.name).trim().toLowerCase()] = true;
+      }
+      var keptSrcCustomers = [];
+      for (var kc = 0; kc < sourceBucket.customers.length; kc++) {
+        var kcObj = sourceBucket.customers[kc];
+        var kcKey = kcObj && kcObj.name ? String(kcObj.name).trim().toLowerCase() : "";
+        if (kcKey && (mode === "all" || transferredCustKeys[kcKey] || selectedSet[kcKey])) {
+          if (!existingSrcDeact[kcKey]) {
+            var movedDeact = JSON.parse(JSON.stringify(kcObj));
+            movedDeact.deactivated_at = nowIso.slice(0, 10);
+            movedDeact.deactivated_reason = "已交接予 " + targetSales;
+            sourceBucket.deactivated_customers.push(movedDeact);
+            existingSrcDeact[kcKey] = true;
+          }
+          deactivatedOnSourceCount++;
+        } else {
+          keptSrcCustomers.push(kcObj);
+        }
+      }
+      sourceBucket.customers = keptSrcCustomers;
+      sourceBucket.updated_at = nowIso;
+      writeJsonFileInFolder(folders.salesFolder, sourceFile, sourceBucket);
+    }
+
+    targetBucket.updated_at = nowIso;
+    writeJsonFileInFolder(folders.salesFolder, targetFile, targetBucket);
+
+    return createJsonOutput({
+      status: "ok",
+      msg: "資料交接完成：已將 " + sourceSales + " 資料移轉至 " + targetSales + "。",
+      summary: {
+        source_sales: sourceSales,
+        target_sales: targetSales,
+        mode: mode,
+        customers: cntCust,
+        quotations: cntQuotes,
+        deals: cntDeals,
+        daily_reports: cntReports,
+        special_products: cntProducts,
+        deactivated_on_source: deactivatedOnSourceCount
+      }
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * 管理員／主管專用：儲存業績數據資料庫「挑戰目標總表」與「產品出貨明細表」至雲端共用資料夾
+ */
+function handleSaveScoreboardGrids(auth, req) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) {
+    return createJsonOutput({
+      status: "error",
+      code: 429,
+      msg: "[系統忙碌] 雲端鎖定排隊中，請稍候再試。"
+    });
+  }
+
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var folders = ensureCloudFolderStructure();
+    var existingSettings = readJsonFileInFolder(folders.sharedFolder, "system_settings.json", {});
+    var liveRoster = readFullRosterFromRegionalSheets(props, { useCache: true });
+    var liveSettings = buildSharedSettingsFromRoster(existingSettings, liveRoster);
+    var scope = getUserAuthorizedScope(auth, liveSettings);
+
+    if (!scope.isAdmin && !scope.isManager) {
+      return createJsonOutput({
+        status: "error",
+        code: 403,
+        msg: "[權限不足] 僅限系統管理員或具數據管理權限之主管可更新目標總表與出貨明細表。"
+      });
+    }
+
+    var existingGrids = readJsonFileInFolder(folders.sharedFolder, "scoreboard_grids.json", {}) || {};
+    var nextGridsByRegion = (existingGrids.grids_by_region && typeof existingGrids.grids_by_region === "object")
+      ? existingGrids.grids_by_region
+      : {};
+    var incTargets = Array.isArray(req.targets_grid) ? req.targets_grid : [];
+    var incShipments = Array.isArray(req.shipments_grid) ? req.shipments_grid : [];
+    var nowIsoGrid = new Date().toISOString();
+
+    var toSave = null;
+    if (scope.isAdmin) {
+      nextGridsByRegion[scope.region] = {
+        targets_grid: incTargets,
+        shipments_grid: incShipments,
+        updated_at: nowIsoGrid,
+        updated_by: auth.salesName
+      };
+      toSave = {
+        targets_grid: incTargets,
+        shipments_grid: incShipments,
+        grids_by_region: nextGridsByRegion,
+        updated_at: nowIsoGrid,
+        updated_by: auth.salesName
+      };
+    } else {
+      // 區域主管僅能寫入自己轄區紀錄；非北區主管不可覆寫全公司頂層總表
+      nextGridsByRegion[scope.region] = {
+        targets_grid: incTargets,
+        shipments_grid: incShipments,
+        updated_at: nowIsoGrid,
+        updated_by: auth.salesName
+      };
+      toSave = {
+        targets_grid: (scope.region === "北區") ? incTargets : (Array.isArray(existingGrids.targets_grid) ? existingGrids.targets_grid : []),
+        shipments_grid: (scope.region === "北區") ? incShipments : (Array.isArray(existingGrids.shipments_grid) ? existingGrids.shipments_grid : []),
+        grids_by_region: nextGridsByRegion,
+        updated_at: nowIsoGrid,
+        updated_by: auth.salesName
+      };
+    }
+
+    writeJsonFileInFolder(folders.sharedFolder, "scoreboard_grids.json", toSave);
+    return createJsonOutput({
+      status: "ok",
+      msg: scope.isAdmin ? "已將目標總表與出貨明細表寫入 Google 雲端硬碟。" : ("已將「" + scope.region + "」目標總表與出貨明細表寫入 Google 雲端硬碟。"),
+      scoreboard_grids: toSave
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * 主管／管理員專用：核准或駁回同仁之領先指標變更申請，直接寫入該同仁雲端檔案
+ */
+function handleReviewDriverRequest(auth, req) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) {
+    return createJsonOutput({
+      status: "error",
+      code: 429,
+      msg: "[系統忙碌] 雲端鎖定排隊中，請稍候再試。"
+    });
+  }
+
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var folders = ensureCloudFolderStructure();
+    var existingSettings = readJsonFileInFolder(folders.sharedFolder, "system_settings.json", {});
+    var liveRoster = readFullRosterFromRegionalSheets(props, { useCache: true });
+    var liveSettings = buildSharedSettingsFromRoster(existingSettings, liveRoster);
+    var scope = getUserAuthorizedScope(auth, liveSettings);
+
+    if (!scope.isAdmin && !scope.isManager) {
+      return createJsonOutput({
+        status: "error",
+        code: 403,
+        msg: "[權限不足] 僅限系統管理員或授權區域主管可審核領先指標變更申請。"
+      });
+    }
+
+    var targetSales = String(req.target_sales || "").trim();
+    var requestId = String(req.request_id || "").trim();
+    var decision = String(req.decision || req.review_action || "").trim();
+    var comment = String(req.comment || "").trim();
+
+    if (!targetSales || !requestId || (decision !== "approve" && decision !== "reject")) {
+      return createJsonOutput({
+        status: "error",
+        code: 400,
+        msg: "[參數錯誤] 缺少申請業務姓名、申請單編號或審核動作。"
+      });
+    }
+
+    if (!scope.isAdmin && getSalespersonRegionInSettings(targetSales, liveSettings) !== scope.region) {
+      return createJsonOutput({
+        status: "error",
+        code: 403,
+        msg: "[跨區禁止] 區域主管僅可審核所屬區域（「" + scope.region + "」）同仁之領先指標申請。"
+      });
+    }
+
+    var targetFile = sanitizeSalesFileName(targetSales);
+    var targetBucket = readJsonFileInFolder(folders.salesFolder, targetFile, createEmptySalesBucket(targetSales));
+    if (!Array.isArray(targetBucket.driver_requests)) targetBucket.driver_requests = [];
+    if (!Array.isArray(targetBucket.driver_metrics)) targetBucket.driver_metrics = [];
+
+    var matchedReq = null;
+    for (var i = 0; i < targetBucket.driver_requests.length; i++) {
+      if (targetBucket.driver_requests[i] && String(targetBucket.driver_requests[i].id) === requestId) {
+        matchedReq = targetBucket.driver_requests[i];
+        break;
+      }
+    }
+
+    if (!matchedReq) {
+      return createJsonOutput({
+        status: "error",
+        code: 404,
+        msg: "雲端檔案找不到對應的領先指標變更申請單，可能已處理或被刪除。"
+      });
+    }
+
+    var nowIso = new Date().toISOString();
+    var todayStr = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy-MM-dd");
+    matchedReq.review_status = decision === "approve" ? "已核准" : "已駁回";
+    matchedReq.reviewer_name = auth.salesName;
+    matchedReq.reviewer_comment = comment ? ("[" + auth.salesName + "] " + comment) : ("[" + auth.salesName + "] 審核完成");
+    matchedReq.reviewed_at = nowIso;
+
+    if (decision === "approve") {
+      var updatedLine = false;
+      for (var j = 0; j < targetBucket.driver_metrics.length; j++) {
+        var dm = targetBucket.driver_metrics[j];
+        if (dm && dm.product_line === matchedReq.product_line) {
+          dm.driver_name = matchedReq.new_driver_name;
+          dm.target_val = Number(matchedReq.new_target_val) || 0;
+          dm.actual_val = 0;
+          dm.unit = matchedReq.new_unit || dm.unit || "場";
+          dm.start_date = todayStr;
+          dm.days_active = 0;
+          dm.weeks_active = 0;
+          dm.can_change = false;
+          dm.days_remaining = 28;
+          dm.rate_pct = 0;
+          dm.traffic_light = "red";
+          dm.light_text = "未達標";
+          dm.bar_class = "bar-danger";
+          updatedLine = true;
+          break;
+        }
+      }
+      if (!updatedLine) {
+        targetBucket.driver_metrics.push({
+          id: Date.now(),
+          sales_name: targetSales,
+          product_line: matchedReq.product_line,
+          driver_name: matchedReq.new_driver_name,
+          target_val: Number(matchedReq.new_target_val) || 0,
+          actual_val: 0,
+          unit: matchedReq.new_unit || "場",
+          period_type: "月",
+          start_date: todayStr,
+          days_active: 0,
+          weeks_active: 0,
+          can_change: false,
+          days_remaining: 28,
+          rate_pct: 0,
+          traffic_light: "red",
+          light_text: "未達標",
+          bar_class: "bar-danger"
+        });
+      }
+    }
+
+    targetBucket.updated_at = nowIso;
+    writeJsonFileInFolder(folders.salesFolder, targetFile, targetBucket);
+
+    return createJsonOutput({
+      status: "ok",
+      msg: decision === "approve" ? "申請已核准！新領先指標已寫入雲端並正式生效。" : "已駁回申請並寫入雲端紀錄。",
+      target_sales: targetSales,
+      driver_metrics: targetBucket.driver_metrics,
+      driver_requests: targetBucket.driver_requests
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function createJsonOutput(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
