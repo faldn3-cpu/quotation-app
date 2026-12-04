@@ -16,7 +16,7 @@
   <link rel="apple-touch-icon" href="apple-touch-icon-v2.png" />
 
   <!-- 核心微軟現代辦公風格樣式表 (相對路徑支援 GitHub Pages) -->
-  <link rel="stylesheet" href="css/style.css?v=20261203_v1_1_12" />
+  <link rel="stylesheet" href="css/style.css?v=20261204_v1_1_13" />
 
   <!-- Google Identity Services 官方驗證腳本 -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
@@ -2658,9 +2658,34 @@
                 <p class="card-desc">對照上月實績與注文殘，填入未來三個月預估（千元）</p>
               </div>
               <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                <button type="button" id="btnFcCopyPrevCusts" class="fluent-btn">帶入上月客戶清單</button>
                 <button type="button" id="btnFcAutofillBacklog" class="fluent-btn">將注文殘帶入空白預估</button>
                 <button type="button" id="btnFcAddCustProdRow" class="fluent-btn primary">+ 新增客戶產品列</button>
               </div>
+            </div>
+
+            <!-- 逐戶確認進度與目標缺口導航列 -->
+            <div id="fcProgressAndGapsBar" class="fc-progress-gaps-bar">
+              <div class="fc-progress-row">
+                <div class="fc-progress-left">
+                  <span id="fcConfirmProgressText" class="fc-progress-text">已確認 0 / 0 家｜待確認 0 家</span>
+                  <div class="fluent-progress-bg fc-confirm-bar-bg">
+                    <div id="fcConfirmProgressFill" class="fluent-progress-bar bar-danger" style="width: 0%;"></div>
+                  </div>
+                </div>
+                <div class="fc-progress-controls">
+                  <div id="fcConfirmFilterPills" class="fc-pill-group" role="group" aria-label="篩選確認狀態">
+                    <button type="button" class="fc-filter-pill active" data-confirm-filter="ALL">全部</button>
+                    <button type="button" class="fc-filter-pill" data-confirm-filter="PENDING">只看未確認</button>
+                    <button type="button" class="fc-filter-pill" data-confirm-filter="DONE">已確認</button>
+                  </div>
+                  <div id="fcLayoutModeToggle" class="fc-pill-group" role="group" aria-label="切換填報顯示模式">
+                    <button type="button" class="fc-filter-pill active" data-fc-layout="cards">逐戶卡片</button>
+                    <button type="button" class="fc-filter-pill" data-fc-layout="table">精簡表格</button>
+                  </div>
+                </div>
+              </div>
+              <div id="fcProductGapStrip" class="fc-gap-strip"></div>
             </div>
 
             <!-- 篩選列與快速新增列 -->
@@ -2684,7 +2709,9 @@
               <button type="button" id="btnFcCancelAddRow" class="fluent-btn">取消</button>
             </div>
 
-            <div class="fluent-table-wrapper">
+            <div id="fcCustomerCardsContainer" class="fc-cards-list"></div>
+
+            <div id="fcSimpleTableWrap" class="fluent-table-wrapper hidden">
               <table class="fc-simple-table" id="fcSimpleCustTable">
                 <thead>
                   <tr>
@@ -2838,7 +2865,7 @@
 
           <div class="settings-version-tag">
             <span id="settingsFooterVersionText" class="version-text"
-              data-version-template="系統版本：{v}">系統版本：v1.1.12</span>
+              data-version-template="系統版本：{v}">系統版本：v1.1.13</span>
             <button id="btnClearCacheSettings" class="btn-clear-cache" type="button" title="清除快取並載入最新版">
               <svg class="icon-svg-xs" viewBox="0 0 24 24">
                 <path
@@ -3525,6 +3552,26 @@
             style="display:flex; justify-content:flex-end; gap:8px; border-top:1px solid var(--border-light); padding-top:12px;">
             <button type="button" id="btnCancelClearFcBase" class="fluent-btn secondary">取消</button>
             <button type="button" id="btnConfirmClearFcBase" class="fluent-btn danger">確定清空</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 匯出業績預測總表前確認對話框 -->
+      <div id="modalConfirmExportForecast" class="modal-overlay hidden">
+        <div class="fluent-dialog" style="max-width: 460px;">
+          <div class="dialog-header"
+            style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border-light); padding-bottom:10px;">
+            <h3 style="margin:0; font-size:1.02rem; font-weight:700; color:var(--text-primary);">匯出預測總表確認</h3>
+            <button type="button" id="btnCloseExportFcModal"
+              style="background:none; border:none; font-size:1.2rem; cursor:pointer; color:var(--text-secondary);">&times;</button>
+          </div>
+          <div class="dialog-body" style="padding:14px 0;">
+            <div id="fcExportConfirmSummary" class="fc-export-summary-box"></div>
+          </div>
+          <div class="dialog-footer"
+            style="display:flex; justify-content:flex-end; gap:8px; border-top:1px solid var(--border-light); padding-top:12px;">
+            <button type="button" id="btnCancelExportFc" class="fluent-btn secondary">返回繼續填報</button>
+            <button type="button" id="btnConfirmExportFc" class="fluent-btn primary">確認並匯出 Excel</button>
           </div>
         </div>
       </div>
@@ -4598,7 +4645,7 @@
 
       <div class="login-card-footer">
         <span class="login-security-badge">企業授權存取保護</span>
-        <span data-version-template="系統版本：{v}">系統版本：v1.1.12</span>
+        <span data-version-template="系統版本：{v}">系統版本：v1.1.13</span>
       </div>
     </div>
   </div>
@@ -4788,13 +4835,13 @@
   <div id="authToastBanner" class="auth-toast-banner hidden"></div>
 
   <!-- 引用前端主腳本 (相對路徑) -->
-  <script src="js/app.js?v=20261203_v1_1_12"></script>
+  <script src="js/app.js?v=20261204_v1_1_13"></script>
 
   <!-- 註冊 Service Worker 實現 PWA 手機安裝為 App 與離線快取 -->
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', function () {
-        navigator.serviceWorker.register('./sw.js?v=20261203_v1_1_12')
+        navigator.serviceWorker.register('./sw.js?v=20261204_v1_1_13')
           .then(function (reg) {
             reg.update();
             console.log('[PWA] Service Worker 註冊成功，範疇：', reg.scope);

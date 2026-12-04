@@ -12209,3 +12209,431 @@ html[data-theme="dark"] .sp-status-rejected {
     grid-template-columns: 1fr;
   }
 }
+
+/* ==============================================================================
+   業績預測逐戶確認卡片與目標缺口導航樣式 (v1.1.13)
+   ============================================================================== */
+.fc-progress-gaps-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
+}
+
+.fc-progress-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.fc-progress-left {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 220px;
+  flex: 1;
+}
+
+.fc-progress-text {
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.fc-confirm-bar-bg {
+  height: 7px;
+  max-width: 340px;
+}
+
+.fc-progress-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.fc-pill-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-card);
+  gap: 3px;
+}
+
+.fc-filter-pill {
+  min-height: 30px;
+  padding: 4px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.fc-filter-pill:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.fc-filter-pill.active {
+  background: var(--color-accent);
+  color: #ffffff;
+}
+
+.fc-gap-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.fc-gap-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  border: 1px solid var(--border-card);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-size: 0.8rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.fc-gap-chip.is-static {
+  cursor: default;
+}
+
+.fc-gap-chip.is-gap {
+  border-color: rgba(217, 119, 6, 0.5);
+  background: rgba(245, 158, 11, 0.12);
+  color: #b45309;
+}
+
+.fc-gap-chip.is-met {
+  border-color: rgba(16, 124, 65, 0.45);
+  background: rgba(16, 124, 65, 0.1);
+  color: #107c41;
+}
+
+.fc-gap-chip.is-active {
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 2px var(--color-accent-light);
+}
+
+html[data-theme="dark"] .fc-gap-chip.is-gap {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(251, 191, 36, 0.45);
+  color: #fcd34d;
+}
+
+html[data-theme="dark"] .fc-gap-chip.is-met {
+  background: rgba(34, 197, 94, 0.16);
+  border-color: rgba(74, 222, 128, 0.45);
+  color: #4ade80;
+}
+
+.fc-cards-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.fc-cards-empty {
+  padding: 24px 14px;
+  text-align: center;
+  border-radius: 8px;
+  border: 1px dashed var(--border-card);
+  color: var(--text-tertiary);
+  font-size: 0.9rem;
+}
+
+.fc-cust-card {
+  border-radius: 8px;
+  border: 1px solid var(--border-card);
+  border-left: 4px solid #d97706;
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.fc-cust-card.is-confirmed {
+  border-left-color: #107c41;
+}
+
+.fc-cust-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  background: var(--bg-subtle);
+  cursor: pointer;
+  user-select: none;
+  flex-wrap: wrap;
+}
+
+.fc-cust-card-head:hover {
+  background: var(--bg-hover);
+}
+
+.fc-cust-card-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.fc-cust-card-title {
+  margin: 0;
+  font-size: 0.98rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.fc-cust-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 9999px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.fc-cust-status-pill.is-pending {
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+  border: 1px solid rgba(217, 119, 6, 0.4);
+}
+
+.fc-cust-status-pill.is-done {
+  background: rgba(16, 124, 65, 0.14);
+  color: #107c41;
+  border: 1px solid rgba(16, 124, 65, 0.35);
+}
+
+html[data-theme="dark"] .fc-cust-status-pill.is-pending {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
+  border-color: rgba(251, 191, 36, 0.45);
+}
+
+html[data-theme="dark"] .fc-cust-status-pill.is-done {
+  background: rgba(34, 197, 94, 0.2);
+  color: #4ade80;
+  border-color: rgba(74, 222, 128, 0.45);
+}
+
+.fc-cust-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.fc-cust-card-subtotal {
+  font-weight: 700;
+  color: var(--color-accent);
+}
+
+.fc-cust-card-toggle {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.fc-cust-card-body {
+  display: flex;
+  flex-direction: column;
+}
+
+.fc-cust-card.is-collapsed .fc-cust-card-body {
+  display: none;
+}
+
+.fc-cust-prod-row {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-top: 1px solid var(--border-light);
+}
+
+.fc-prod-top-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.fc-prod-ref-line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 0.83rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.fc-prod-ref-backlog {
+  color: var(--color-accent);
+  font-weight: 700;
+}
+
+.fc-prod-input-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.fc-prod-input-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fc-prod-input-cell label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.fc-prod-input-cell input {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.fc-prod-quick-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.fc-quick-chip-btn {
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-card);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.fc-quick-chip-btn:hover {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+  background: var(--color-accent-light);
+}
+
+.fc-btn-zero-order.is-active {
+  background: rgba(16, 124, 65, 0.14);
+  border-color: rgba(16, 124, 65, 0.45);
+  color: #107c41;
+}
+
+html[data-theme="dark"] .fc-btn-zero-order.is-active {
+  background: rgba(34, 197, 94, 0.2);
+  border-color: rgba(74, 222, 128, 0.45);
+  color: #4ade80;
+}
+
+.fc-export-summary-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--text-primary);
+}
+
+.fc-export-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
+  font-variant-numeric: tabular-nums;
+}
+
+.fc-export-warn-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(217, 119, 6, 0.45);
+  color: #92400e;
+  font-weight: 600;
+}
+
+html[data-theme="dark"] .fc-export-warn-box {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(251, 191, 36, 0.45);
+  color: #fde68a;
+}
+
+@media (max-width: 767px) {
+  .fc-progress-gaps-bar {
+    padding: 10px 12px;
+  }
+
+  .fc-progress-controls {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .fc-cust-card-head {
+    padding: 10px 12px;
+  }
+
+  .fc-cust-prod-row {
+    padding: 10px 12px;
+  }
+
+  .fc-prod-input-grid {
+    gap: 6px;
+  }
+
+  .fc-prod-input-cell input {
+    min-height: 38px;
+    padding: 6px 8px;
+    font-size: 0.92rem;
+  }
+
+  .fc-quick-chip-btn {
+    min-height: 36px;
+    padding: 6px 10px;
+  }
+
+  .fc-export-kv-grid {
+    grid-template-columns: 1fr;
+  }
+}
